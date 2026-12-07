@@ -3,11 +3,11 @@
 (function () {
   const media = window.matchMedia('(prefers-color-scheme: dark)');
   const root = document.documentElement;
-  let choice = 'light';
+  let choice = 'system';
   let painted = false;
 
   function apply(next) {
-    choice = ['light', 'dark', 'system'].includes(next) ? next : 'light';
+    choice = ['light', 'dark', 'system'].includes(next) ? next : 'system';
     const theme = choice === 'dark' || (choice === 'system' && media.matches) ? 'dark' : 'light';
     if (root.dataset.theme !== theme) {
       // After the first paint, switch every colour at once instead of letting transitions lag.
@@ -20,7 +20,7 @@
     try { if (localStorage.getItem('optionsTheme') !== choice) localStorage.setItem('optionsTheme', choice); } catch (error) {}
   }
 
-  try { apply(localStorage.getItem('optionsTheme')); } catch (error) { apply('light'); }
+  try { apply(localStorage.getItem('optionsTheme')); } catch (error) { apply('system'); }
   media.addEventListener('change', () => apply(choice));
   document.addEventListener('DOMContentLoaded', () => {
     requestAnimationFrame(() => { painted = true; });

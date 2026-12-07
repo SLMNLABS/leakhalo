@@ -10,6 +10,8 @@ function createWelcomeHarness(opts = {}) {
   const clock = opts.clock || createClock();
   const mock = createChromeMock({
     initialLocal: opts.initialLocal || {},
+    initialSession: opts.initialSession || {},
+    omitSessionStorage: opts.omitSessionStorage,
     isOnToolbar: opts.isOnToolbar ?? false,
     omitGetUserSettings: opts.omitGetUserSettings,
     omitUserSettingsChanged: opts.omitUserSettingsChanged,
@@ -17,6 +19,7 @@ function createWelcomeHarness(opts = {}) {
   });
 
   if (opts.storageGetReject) mock.hooks.storageLocalGetReject = opts.storageGetReject;
+  if (opts.storageSessionGetReject) mock.hooks.storageSessionGetReject = opts.storageSessionGetReject;
   if (opts.getUserSettingsReject) mock.hooks.getUserSettingsReject = opts.getUserSettingsReject;
   if (opts.openPopupReject) mock.hooks.openPopupReject = opts.openPopupReject;
   if (opts.openOptionsReject) mock.hooks.openOptionsReject = opts.openOptionsReject;
@@ -255,6 +258,78 @@ test('welcome.js globe rendering, reducedMotion, resize/visibility, copy IP, set
   h.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
   hPoll.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
   hNoPin.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
+  clock.clearAll();
+});
+
+test('v1.3.3 welcome.js setFastDetection stays disabled when enableAutoRefresh is false, and storage.session stale sync works', async () => {
+  const clock = createClock();
+  const now = clock.now();
+
+  // 1. Regression: enableAutoRefresh: false must keep setFastDetection.disabled === true after initial load
+  const hLocked = createWelcomeHarness({
+    clock,
+    initialLocal: {
+      shieldEffective: true,
+      latestV4Info: { ip: '198.51.100.40', countryCode: 'DE', country: 'Germany', city: 'Berlin', isp: 'TestISP' },
+      appSettings: { enableAutoRefresh: false, enableFastDetection: true, enableNotifications: true, enableAntiLeakShield: true }
+    },
+    initialSession: {
+      sessionStale: true,
+      lastCheckedAt: now - 3600_000
+    }
+  });
+  await hLocked.init();
+
+  assert.equal(hLocked.document.getElementById('setNotifications').disabled, false, 'setNotifications unlocked');
+  assert.equal(hLocked.document.getElementById('setAntiLeakShield').disabled, false, 'setAntiLeakShield unlocked');
+  assert.equal(hLocked.document.getElementById('setFastDetection').disabled, true, 'setFastDetection remains disabled when enableAutoRefresh is false');
+
+  // 2. While sessionStale === true, welcome shows loading/checking skeleton instead of yesterday's flag/IP
+  assert.equal(hLocked.document.getElementById('connectionCard').dataset.state, 'loading');
+  assert.equal(hLocked.document.getElementById('connectionCountry').textContent, 'Checking your connection…');
+  assert.equal(hLocked.document.getElementById('connectionV4').textContent, 'Checking…');
+  assert.equal(hLocked.document.getElementById('copyIp').disabled, true);
+  assert.match(hLocked.document.getElementById('connectionFlag').src, /icon48\.png/);
+
+  // 3. Clearing sessionStale via area === 'session' immediately reveals live IP/flag
+  await hLocked.mock.chrome.storage.session.set({ sessionStale: false, lastCheckedAt: clock.now() });
+  await clock.flush();
+  assert.equal(hLocked.document.getElementById('connectionCard').dataset.state, 'live');
+  assert.equal(hLocked.document.getElementById('connectionCountry').textContent, 'Germany');
+  assert.equal(hLocked.document.getElementById('connectionV4').textContent, '198.51.100.40');
+  assert.equal(hLocked.document.getElementById('copyIp').disabled, false);
+
+  // Non-local/non-session storage areas are ignored cleanly
+  hLocked.mock.chrome.storage.onChanged.emit({ lastCheckedAt: { newValue: 1 } }, 'sync');
+
+  // 4. Old local lastCheckedAt (> 180s) with omitSessionStorage marks welcome stale
+  const hOld = createWelcomeHarness({
+    clock,
+    omitSessionStorage: true,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.41', countryCode: 'FR', country: 'France' },
+      lastCheckedAt: clock.now() - 240_000
+    }
+  });
+  await hOld.init();
+  assert.equal(hOld.document.getElementById('connectionCard').dataset.state, 'loading');
+
+  // 5. Rejecting storage.session.get degrades gracefully to local state
+  const hSessErr = createWelcomeHarness({
+    clock,
+    storageSessionGetReject: new Error('session unavailable'),
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.42', countryCode: 'NL', country: 'Netherlands' },
+      lastCheckedAt: clock.now()
+    }
+  });
+  await hSessErr.init();
+  assert.equal(hSessErr.document.getElementById('connectionCard').dataset.state, 'live');
+  assert.equal(hSessErr.document.getElementById('connectionV4').textContent, '198.51.100.42');
+
+  hLocked.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
+  hOld.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
+  hSessErr.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
   clock.clearAll();
 });
 

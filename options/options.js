@@ -71,7 +71,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     showMap: true,
     showTimeZone: false,
     badgeMode: 'flag',
-    optionsTheme: 'light',
+    optionsTheme: 'system',
     maskIp: false
   };
 
@@ -163,7 +163,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       for (const radio of badgeRadios) radio.checked = radio.value === badgeMode;
     }
     if (!skipPending || !pendingCounts.has('optionsTheme')) {
-      const theme = ['light', 'dark', 'system'].includes(settings.optionsTheme) ? settings.optionsTheme : 'light';
+      const theme = ['light', 'dark', 'system'].includes(settings.optionsTheme) ? settings.optionsTheme : 'system';
       for (const radio of themeRadios) radio.checked = radio.value === theme;
       window.leakHaloTheme?.apply(theme);
     }

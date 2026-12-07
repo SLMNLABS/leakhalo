@@ -15,7 +15,6 @@ let errRetryStep = 0;
 let watcherRunning = false;
 let watcherTimer = null;
 let watcherGeneration = 0; // a loop from before a stop/start never schedules itself again
-let watcherTraceIndex = 0;
 let lastUnverifiedWatcherAt = 0;
 let traceSucceededOnce = false;
 let traceFailureTriggered = false;
@@ -24,6 +23,18 @@ const GEO_RETRY_INTERVAL_MS = 15 * 60_000;
 const MANUAL_GEO_REFRESH_MS = 5 * 60_000;
 const ALT_GEO_MANUAL_RETRY_MS = 30_000;
 const GEO_MEMORY_CACHE_MS = 30 * 60_000;
+const STALE_RESULT_MS = 180_000;
+const LOCAL_CHECKED_SYNC_MS = 60_000;
+let WATCHER_COOLDOWN_SHORT_MS = 15 * 60_000;
+let WATCHER_COOLDOWN_LONG_MS = 60 * 60_000;
+let IPV4_HEDGE_MS = 500;
+let GEO_HEDGE_MS = 500;
+let V6_REST_AFTER_MISSES = 3;
+let V6_REST_INTERVAL_MS = 4 * 60_000;
+const V6_MISSES_TO_DROP = 2;
+const CF_TRACE_V6_SKIP_MS = 10 * 60_000;
+let cfTraceV6Until = 0;
+const v6RestState = { missCount: 0, nextProbeAt: 0 };
 // Upper bounds so no single step can leave the extension stuck (e.g. on "Locating...").
 let GEO_LOOKUP_TIMEOUT_MS = 15_000;
 let PROBE_WATCHDOG_MS = 30_000;
@@ -44,6 +55,31 @@ function withTimeout(promise, ms, onTimeout) {
     new Promise(resolve => { timer = setTimeout(() => resolve(onTimeout()), ms); })
   ]).finally(() => clearTimeout(timer));
 }
+// Probe bookkeeping that only matters while the browser runs lives in session storage (memory),
+// so frequent checks do not rewrite the disk; it falls back to local storage where unavailable.
+const sessionStore = chrome.storage.session || chrome.storage.local;
+function persistSessionState(patch) {
+  return sessionStore.set(patch).catch(() => {});
+}
+function setCfTraceV6Until(until) {
+  const next = until || 0;
+  if (cfTraceV6Until === next) return;
+  cfTraceV6Until = next;
+  persistSessionState({ cfTraceV6Until });
+}
+function setV6RestState(missCount, nextProbeAt) {
+  if (v6RestState.missCount === missCount && v6RestState.nextProbeAt === nextProbeAt) return;
+  v6RestState.missCount = missCount;
+  v6RestState.nextProbeAt = nextProbeAt;
+  persistSessionState({ v6RestState: { ...v6RestState } });
+}
+function resetV6RestState() {
+  setV6RestState(0, 0);
+}
+function isDisplayStale(sessionStale, lastCheckedAt, now = Date.now()) {
+  if (sessionStale === true) return true;
+  return typeof lastCheckedAt === 'number' && lastCheckedAt > 0 && (now - lastCheckedAt > STALE_RESULT_MS);
+}
 const geoMemoryCache = new Map();
 const providerCooldowns = {};
 const providerCooldownReady = chrome.storage.local.get('providerCooldowns').then(({ providerCooldowns: saved }) => {
@@ -57,18 +93,51 @@ async function markProviderCooldown(origin, delayMs) {
   for (const [key, until] of Object.entries(providerCooldowns)) if (!(until > now)) delete providerCooldowns[key];
   await chrome.storage.local.set({ providerCooldowns: { ...providerCooldowns } }).catch(() => {});
 }
+async function clearProviderCooldowns() {
+  if (!Object.keys(providerCooldowns).length) return;
+  for (const key of Object.keys(providerCooldowns)) delete providerCooldowns[key];
+  await chrome.storage.local.set({ providerCooldowns: {} }).catch(() => {});
+}
 
 const networkCooldowns = {};
-function markNetworkCooldown(origin, delayMs = 10 * 60_000) {
-  if (origin) networkCooldowns[origin] = Date.now() + delayMs;
+const sessionStateReady = sessionStore.get(['networkCooldowns', 'cfTraceV6Until', 'v6RestState']).then((saved) => {
+  if (saved?.networkCooldowns && typeof saved.networkCooldowns === 'object') {
+    for (const [origin, entry] of Object.entries(saved.networkCooldowns)) {
+      if (!(origin in networkCooldowns)) networkCooldowns[origin] = entry;
+    }
+  }
+  if (typeof saved?.cfTraceV6Until === 'number' && !cfTraceV6Until) cfTraceV6Until = saved.cfTraceV6Until;
+  if (saved?.v6RestState && typeof saved.v6RestState === 'object' && !v6RestState.missCount && !v6RestState.nextProbeAt) {
+    v6RestState.missCount = Number(saved.v6RestState.missCount) || 0;
+    v6RestState.nextProbeAt = Number(saved.v6RestState.nextProbeAt) || 0;
+  }
+}).catch(() => {});
+
+function markNetworkCooldown(origin, delayMs) {
+  if (!origin) return;
+  const now = Date.now();
+  const prev = networkCooldowns[origin];
+  const strikes = typeof delayMs === 'number' ? 1 : ((prev?.strikes || 0) >= 1 ? 2 : 1);
+  const ms = typeof delayMs === 'number' ? delayMs : (strikes >= 2 ? WATCHER_COOLDOWN_LONG_MS : WATCHER_COOLDOWN_SHORT_MS);
+  networkCooldowns[origin] = { until: now + ms, strikes };
+  persistSessionState({ networkCooldowns: { ...networkCooldowns } });
+}
+function resetNetworkCooldown(origin) {
+  if (!origin || !(origin in networkCooldowns)) return;
+  delete networkCooldowns[origin];
+  persistSessionState({ networkCooldowns: { ...networkCooldowns } });
 }
 function clearNetworkCooldowns() {
+  if (!Object.keys(networkCooldowns).length) return;
   for (const key of Object.keys(networkCooldowns)) delete networkCooldowns[key];
+  persistSessionState({ networkCooldowns: {} });
 }
 function isOriginCoolingDown(origin) {
   const now = Date.now();
   if ((providerCooldowns[origin] || 0) > now) return true;
-  if ((networkCooldowns[origin] || 0) > now) return true;
+  const entry = networkCooldowns[origin];
+  const until = typeof entry === 'number' ? entry : (entry?.until || 0);
+  if (until > now) return true;
   return false;
 }
 
@@ -183,7 +252,10 @@ const BADGE_TEXT = { '#f59e0b': '#192b35', '#0284c7': '#ffffff', '#64748b': '#ff
 // Works out icon, badge and title for the current state without rendering anything: the icon is
 // described ({ kind, codes }) so an unchanged state can be recognised before any drawing.
 async function planToolbar(v4Info, v6Info, isOffline, probeError) {
-  const res = await chrome.storage.local.get(['appSettings', 'routeDivergence', 'v4Unverified']);
+  const [res, sess] = await Promise.all([
+    chrome.storage.local.get(['appSettings', 'routeDivergence', 'v4Unverified', 'lastCheckedAt']),
+    sessionStore.get(['sessionStale', 'lastCheckedAt']).catch(() => ({}))
+  ]);
   const badgeMode = (res.appSettings && res.appSettings.badgeMode) ? res.appSettings.badgeMode : 'flag';
 
   // Failure states take precedence over cached locations: a stale flag must not look verified.
@@ -196,7 +268,9 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
       title: probeError ? 'LeakHalo: Unable to verify network' : 'LeakHalo: Disconnected / No Internet Connection'
     };
   }
-  if (!v4Info?.ip && !v6Info?.ip) {
+  const effectiveCheckedAt = typeof sess?.lastCheckedAt === 'number' ? sess.lastCheckedAt : res.lastCheckedAt;
+  const stale = isDisplayStale(sess?.sessionStale, effectiveCheckedAt);
+  if (stale || (!v4Info?.ip && !v6Info?.ip)) {
     const isPaused = res.appSettings?.enableAutoRefresh === false;
     return {
       icon: { kind: 'default' },
@@ -368,8 +442,11 @@ async function deliverIPChangeNotification(type, oldIp, newGeo) {
     if (newCode) {
       const flagCandidate = chrome.runtime.getURL(`assets/flags/flag-${newCode.toLowerCase()}.png`);
       try {
-        const flagRes = await fetch(flagCandidate, { method: 'HEAD' });
-        if (flagRes.ok) iconUrl = flagCandidate;
+        const flagRes = await fetch(flagCandidate);
+        if (flagRes.ok) {
+          iconUrl = flagCandidate;
+          flagRes.body?.cancel?.().catch(() => {});
+        }
       } catch (e) {}
     }
 
@@ -438,7 +515,7 @@ chrome.notifications?.onClicked?.addListener((id) => chrome.notifications.clear(
 // Answers from IP and location services are a few hundred bytes; anything far larger is not one.
 const MAX_RESPONSE_BYTES = 64 * 1024;
 async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
-  await providerCooldownReady;
+  await Promise.all([providerCooldownReady, sessionStateReady]);
   const origin = new URL(url).origin;
   if (isOriginCoolingDown(origin)) throw new Error('Provider cooling down');
   const controller = new AbortController();
@@ -564,42 +641,84 @@ function isValidIPv6(ip) {
 
 // IPv4 is discovered from two independent vantage points at once:
 //   edge        – Cloudflare's network (trace endpoint, then icanhazip, which Cloudflare operates)
-//   independent – ipify, then Amazon's checkip
+//   independent – ipify, then ident.me, SeeIP, and Amazon's checkip
 // Proxies, VPN rules and provider routing can send some destinations through another public IP,
 // so the two may legitimately see different public IPs. The displayed IP always comes from the
 // edge group (falling back to the independent group), so the answer never depends on which
 // endpoint happened to respond first or on whether the popup is open.
-async function firstIPv4(sources) {
-  for (const source of sources) {
-    try { return await source(); } catch (e) {}
-  }
-  return null;
+function firstIPv4(sources, hedgeMs = IPV4_HEDGE_MS) {
+  const active = sources.filter(s => !isOriginCoolingDown(s.origin));
+  if (!active.length) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    const failedOrigins = new Set();
+    let settled = false;
+    let nextIndex = 0;
+    let inFlight = 0;
+    let hedgeTimer = null;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hedgeTimer);
+      try { controller.abort(); } catch (e) {}
+      if (value) {
+        resetNetworkCooldown(value.origin);
+        for (const failed of failedOrigins) markNetworkCooldown(failed);
+      }
+      resolve(value ? value.result : null);
+    };
+
+    const startNext = () => {
+      if (settled || nextIndex >= active.length) return;
+      const item = active[nextIndex++];
+      inFlight++;
+      clearTimeout(hedgeTimer);
+      if (nextIndex < active.length) {
+        hedgeTimer = setTimeout(startNext, hedgeMs);
+      }
+      item.run(controller.signal).then((result) => {
+        finish({ origin: item.origin, result });
+      }).catch((err) => {
+        inFlight--;
+        if (!settled && err?.code !== 'CF_V6_ONLY' && !controller.signal.aborted) {
+          failedOrigins.add(item.origin);
+        }
+        if (!settled) {
+          if (nextIndex < active.length) startNext();
+          else if (inFlight <= 0) finish(null);
+        }
+      });
+    };
+
+    startNext();
+  });
 }
 
-// On dual-stack networks Chrome reaches cloudflare.com over IPv6, so its trace reports the IPv6
-// address. Then icanhazip (IPv4-only, also on Cloudflare's network) answers instead, and for a
-// while the trace is skipped rather than costing every check an extra round trip.
-const CF_TRACE_V6_SKIP_MS = 10 * 60_000;
-let cfTraceV6Until = 0;
-
 async function probePublicIPv4(isManual = false) {
+  await Promise.all([providerCooldownReady, sessionStateReady]);
   if (isManual) {
-    cfTraceV6Until = 0;
+    setCfTraceV6Until(0);
     clearNetworkCooldowns();
   }
   const buster = `_t=${Date.now()}`;
-  const plain = (url, source) => () => fetchWithTimeout(url, {}, 2000).then(async (res) => {
+  const plain = (url, source) => (signal) => fetchWithTimeout(url, { signal }, 2000).then(async (res) => {
     if (!res.ok) throw new Error();
     const ip = ((await res.text()) || '').trim();
     if (isValidIPv4(ip)) return { ip, countryCode: '', source };
     throw new Error();
   });
-  const cloudflare = () => fetchWithTimeout(`https://cloudflare.com/cdn-cgi/trace?${buster}`, {}, 2000).then(async (res) => {
+  const cloudflare = (signal) => fetchWithTimeout(`https://cloudflare.com/cdn-cgi/trace?${buster}`, { signal }, 2000).then(async (res) => {
     if (!res.ok) throw new Error();
     const text = await res.text();
     const ipMatch = text.match(/^ip=([^\r\n]+)/m);
     const locMatch = text.match(/^loc=([^\r\n]+)/m);
-    if (ipMatch && ipMatch[1].includes(':')) cfTraceV6Until = Date.now() + CF_TRACE_V6_SKIP_MS;
+    if (ipMatch && ipMatch[1].includes(':')) {
+      setCfTraceV6Until(Date.now() + CF_TRACE_V6_SKIP_MS);
+      const err = new Error('CF IPv6 trace');
+      err.code = 'CF_V6_ONLY';
+      throw err;
+    }
     if (ipMatch && isValidIPv4(ipMatch[1].trim())) {
       return {
         ip: ipMatch[1].trim(),
@@ -609,24 +728,29 @@ async function probePublicIPv4(isManual = false) {
     }
     throw new Error();
   });
-  const ipify = () => fetchWithTimeout(`https://api.ipify.org?format=json&${buster}`, {}, 2000).then(async (res) => {
+  const ipify = (signal) => fetchWithTimeout(`https://api.ipify.org?format=json&${buster}`, { signal }, 2000).then(async (res) => {
     if (!res.ok) throw new Error();
     const data = await res.json();
     if (data && isValidIPv4(data.ip)) return { ip: data.ip.trim(), countryCode: '', source: 'ipify' };
     throw new Error();
   });
-  const identMe = () => plain(`https://v4.ident.me?${buster}`, 'ident.me')();
-  const seeIp = () => plain(`https://ipv4.seeip.org?${buster}`, 'seeip')();
 
   const edgeSources = [];
-  if (Date.now() >= cfTraceV6Until && !isOriginCoolingDown('https://cloudflare.com')) {
-    edgeSources.push(cloudflare);
+  if (Date.now() >= cfTraceV6Until) {
+    edgeSources.push({ origin: 'https://cloudflare.com', run: cloudflare });
   }
-  edgeSources.push(plain(`https://ipv4.icanhazip.com?${buster}`, 'icanhazip'));
+  edgeSources.push({ origin: 'https://ipv4.icanhazip.com', run: plain(`https://ipv4.icanhazip.com?${buster}`, 'icanhazip') });
+
+  const independentSources = [
+    { origin: 'https://api.ipify.org', run: ipify },
+    { origin: 'https://v4.ident.me', run: plain(`https://v4.ident.me?${buster}`, 'ident.me') },
+    { origin: 'https://ipv4.seeip.org', run: plain(`https://ipv4.seeip.org?${buster}`, 'seeip') },
+    { origin: 'https://checkip.amazonaws.com', run: plain(`https://checkip.amazonaws.com?${buster}`, 'Amazon') }
+  ];
 
   const [edge, independent] = await Promise.all([
     firstIPv4(edgeSources),
-    firstIPv4([ipify, identMe, seeIp])
+    firstIPv4(independentSources)
   ]);
 
   return { edge, independent };
@@ -913,9 +1037,9 @@ function splitAsnPrefix(org) {
 
 // Matched as whole words, so "cloud" no longer catches an ISP in St. Cloud and "aws" no word
 // that merely contains it. Relay and mobile networks are checked before datacenters: Cloudflare
-// WARP runs on Cloudflare's network but is a relay, not a hosting provider.
-const RELAY_PATTERN = /\b(cloudflare warp|icloud private relay|private relay|mullvad|proton ?vpn|proton ag|nordvpn|nord security|expressvpn|express vpn|surfshark|windscribe|ivpn|private internet access|cyberghost|hide\.me|tor exit|vpn)\b/i;
-const MOBILE_PATTERN = /\b(mobile|cellular|irancell|mtn irancell|mobile communication company of iran|rightel|t-mobile|verizon wireless|vodafone mobile)\b/i;
+// WARP runs on Cloudflare's network (AS13335) but is a relay, while AS13335 alone is Datacenter.
+const RELAY_PATTERN = /\b(cloudflare warp|icloud private relay|private relay|mullvad|proton ?vpn|proton ag|nordvpn|nord security|expressvpn|express vpn|surfshark|windscribe|ivpn|private internet access|cyberghost|hide\.me|tor exit|tailscale|wireguard|openvpn|mysterium|adguard vpn|hotspot shield|tunnelbear|vyprvpn|ipvanish|purevpn|airvpn|perfect privacy|vpn)\b/i;
+const MOBILE_PATTERN = /\b(mobile|cellular|irancell|mtn irancell|mobile communication company of iran|mci|rightel|t-mobile|verizon wireless|vodafone mobile|at&t mobility|orange mobile|china mobile|jio|airtel mobile|turkcell|megafon|beeline mobile)\b/i;
 const DATACENTER_PATTERN = new RegExp('\\b(' + [
   'hetzner', 'ovh', 'ovhcloud', 'digitalocean', 'amazon', 'aws', 'google cloud', 'linode', 'akamai',
   'vultr', 'm247', 'leaseweb', 'choopa', 'oracle', 'cloudflare', 'fastly', 'serverius', 'contabo',
@@ -926,18 +1050,34 @@ const DATACENTER_PATTERN = new RegExp('\\b(' + [
   'worldstream', 'velia', 'ionos', '1and1', 'strato', 'aruba', 'selectel', 'timeweb', 'reg\\.ru', 'beget',
   'gcore', 'edgecenter', 'cdn77', 'latitude\\.sh', 'cherry servers'
 ].join('|') + ')\\b', 'i');
+const RELAY_ASNS = new Set(['AS209103', 'AS62371', 'AS39351']);
+const MOBILE_ASNS = new Set(['AS44244', 'AS197207', 'AS57218', 'AS21928', 'AS22394', 'AS20057']);
+// AS13335 is Cloudflare's global infrastructure (Datacenter); only explicit Cloudflare WARP is VPN / Relay.
+const DATACENTER_ASNS = new Set([
+  'AS13335', 'AS16509', 'AS14618', 'AS15169', 'AS396982', 'AS8075', 'AS14061', 'AS24940', 'AS16276',
+  'AS63949', 'AS20473', 'AS31898', 'AS51167', 'AS12876', 'AS9009', 'AS60068', 'AS54113', 'AS45102',
+  'AS132203', 'AS60781', 'AS16265', 'AS47583', 'AS202425', 'AS212238', 'AS199524', 'AS210644',
+  'AS44477', 'AS53667'
+]);
+
+function normalizeAsn(rawAsn, org) {
+  const raw = rawAsn === null || rawAsn === undefined ? '' : String(rawAsn).trim().toUpperCase();
+  if (/^AS\d+$/.test(raw)) return raw;
+  if (/^\d+$/.test(raw)) return `AS${raw}`;
+  return splitAsnPrefix(org).asn;
+}
 
 function classifyConnectionType(data) {
   const text = [data.isp, data.org, data.domain].filter(Boolean).join(' ');
   const rawType = (data.type || '').toLowerCase();
+  const asn = normalizeAsn(data.asn, data.org);
 
   if (data.isVpn || data.isProxy || rawType === 'vpn' || rawType === 'proxy') return 'VPN / Relay';
-  if (RELAY_PATTERN.test(text)) return 'VPN / Relay';
+  if (RELAY_PATTERN.test(text) || (asn && RELAY_ASNS.has(asn))) return 'VPN / Relay';
   if (data.isMobile || rawType === 'cellular' || rawType === 'mobile') return 'Mobile';
-  if (MOBILE_PATTERN.test(text)) return 'Mobile';
+  if (MOBILE_PATTERN.test(text) || (asn && MOBILE_ASNS.has(asn))) return 'Mobile';
   if (data.isHosting || rawType === 'hosting' || rawType === 'datacenter') return 'Datacenter';
-  if (DATACENTER_PATTERN.test(text)) return 'Datacenter';
-  if (['residential', 'isp', 'broadband'].includes(rawType)) return 'Residential';
+  if (DATACENTER_PATTERN.test(text) || (asn && DATACENTER_ASNS.has(asn))) return 'Datacenter';
   return 'Unknown';
 }
 
@@ -996,9 +1136,11 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     const countryCode = normalizeCountryCode(data.country_code) || normalizeCountryCode(initialCountryCode);
     const countryName = getFullCountryName(countryCode, data.country);
     const ispStr = (data.connection && (data.connection.isp || data.connection.org)) || 'N/A';
+    const asnStr = data.connection && data.connection.asn ? `AS${data.connection.asn}` : 'N/A';
     const connType = classifyConnectionType({
       isp: ispStr,
       org: data.connection?.org,
+      asn: asnStr,
       domain: data.connection?.domain,
       type: data.connection?.type,
       isVpn: data.connection?.is_vpn,
@@ -1008,7 +1150,7 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     return {
       ip, country: countryName, countryCode,
       city: cleanPlace(data.city), region: cleanPlace(data.region),
-      isp: ispStr, asn: data.connection && data.connection.asn ? `AS${data.connection.asn}` : 'N/A',
+      isp: ispStr, asn: asnStr,
       timezone: (data.timezone && data.timezone.id) || 'N/A',
       connectionType: connType, ...normalizeLatLon(data.latitude, data.longitude), updatedAt: Date.now()
     };
@@ -1025,7 +1167,7 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     const org = splitAsnPrefix(data.organization);
     const asnStr = data.asn ? `AS${data.asn}` : (org.asn || 'N/A');
     const ispStr = data.organization_name || org.name || 'N/A';
-    const connType = classifyConnectionType({ isp: ispStr, org: data.organization || data.organization_name });
+    const connType = classifyConnectionType({ isp: ispStr, org: data.organization || data.organization_name, asn: asnStr });
     return {
       ip, country: countryName, countryCode,
       city: cleanPlace(data.city), region: cleanPlace(data.region),
@@ -1049,7 +1191,7 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     const org = splitAsnPrefix(data.org);
     const asnStr = org.asn || 'N/A';
     const ispStr = org.name || 'N/A';
-    const connType = classifyConnectionType({ isp: ispStr, org: data.org });
+    const connType = classifyConnectionType({ isp: ispStr, org: data.org, asn: asnStr });
     return {
       ip, country: countryName, countryCode,
       city: cleanPlace(data.city), region: cleanPlace(data.region),
@@ -1088,7 +1230,7 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
       if (p2Started || resolved) return;
       p2Started = true;
       pendingCount++;
-      const timerP3 = setTimeout(startP3, 1200);
+      const timerP3 = setTimeout(startP3, GEO_HEDGE_MS);
       timers.push(timerP3);
       tryGeojs().then(finish).catch(() => {
         clearTimeout(timerP3);
@@ -1099,7 +1241,7 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     };
 
     pendingCount++;
-    const timerP2 = setTimeout(startP2, 1200);
+    const timerP2 = setTimeout(startP2, GEO_HEDGE_MS);
     timers.push(timerP2);
     tryIpwho().then(finish).catch(() => {
       clearTimeout(timerP2);
@@ -1213,10 +1355,6 @@ function scheduleErrRetry(delay) {
   if (typeof errRetryTimer === 'object' && typeof errRetryTimer?.unref === 'function') errRetryTimer.unref();
 }
 
-// Probe bookkeeping that only matters while the browser runs lives in session storage (memory),
-// so frequent checks do not rewrite the disk; it falls back to local storage where unavailable.
-const sessionStore = chrome.storage.session || chrome.storage.local;
-
 // Same fields as routeState apart from the probe timestamp, to skip rewriting an unchanged state.
 const sameRouteState = (a, b) => JSON.stringify({ ...(a || {}), lastPairAt: 0, pairSeen: null }) === JSON.stringify({ ...(b || {}), lastPairAt: 0, pairSeen: null });
 
@@ -1225,9 +1363,9 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
     if (!forceRefresh) return activeProbePromise;
     if (isManual) queuedForceIsManual = true;
     if (!queuedForceProbePromise) {
-      const qGen = probeGeneration;
+      const qClear = clearGeneration;
       queuedForceProbePromise = activeProbePromise.catch(() => {}).then(() => {
-        if (qGen !== probeGeneration) return null;
+        if (qClear !== clearGeneration) return null;
         const manual = queuedForceIsManual;
         queuedForceProbePromise = null;
         queuedForceIsManual = false;
@@ -1243,19 +1381,26 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
   const commit = async (values) => { if (current() && Object.keys(values).length) await chrome.storage.local.set(values); };
   const work = (async () => {
     {
-      const stored = await chrome.storage.local.get([
-        'latestV4Info',
-        'latestV6Info',
-        'isOffline',
-        'probeError',
-        'v4Unverified',
-        'appSettings',
-        'routeState',
-        'routeDivergence',
-        'pendingV6Notice',
-        'lastKnownV6Ip'
+      await Promise.all([providerCooldownReady, sessionStateReady]);
+      const [stored, sessionData] = await Promise.all([
+        chrome.storage.local.get([
+          'latestV4Info',
+          'latestV6Info',
+          'isOffline',
+          'probeError',
+          'v4Unverified',
+          'appSettings',
+          'routeState',
+          'routeDivergence',
+          'pendingV6Notice',
+          'lastKnownV6Ip',
+          'lastCheckedAt'
+        ]),
+        sessionStore.get(['lastProbeAt', 'lastCheckedAt', 'sessionStale']).catch(() => ({}))
       ]);
-      const { lastProbeAt } = await sessionStore.get('lastProbeAt').catch(() => ({}));
+      const lastProbeAt = sessionData?.lastProbeAt;
+      const effectiveCheckedAt = typeof sessionData?.lastCheckedAt === 'number' ? sessionData.lastCheckedAt : stored.lastCheckedAt;
+      const wasStale = isDisplayStale(sessionData?.sessionStale, effectiveCheckedAt);
 
       const cachedV4 = stored.latestV4Info || null;
       const cachedV6 = stored.latestV6Info || null;
@@ -1268,41 +1413,64 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
       const watchRoutes = !!stored.routeDivergence && stored.appSettings?.warnRouteDivergence === true;
       const fastPopupWatch = minimumIntervalMs < PROBE_INTERVAL_MS && (stored.isOffline || stored.probeError || watchRoutes);
       const interval = fastPopupWatch ? Math.min(minimumIntervalMs, POPUP_PROBE_INTERVAL_MS) : minimumIntervalMs;
-      if (!forceRefresh && !hasPending && hasResult && Date.now() - (lastProbeAt || 0) < interval) {
+      if (!forceRefresh && !hasPending && !wasStale && hasResult && Date.now() - (lastProbeAt || 0) < interval) {
         return result(cachedV4, cachedV6, stored.isOffline === true, stored.probeError === true);
       }
 
-      if (current()) await sessionStore.set({ lastProbeAt: Date.now() }).catch(() => {});
+      if (current()) await persistSessionState({ lastProbeAt: Date.now() });
 
       // The browser knows it has no network: show that at once, without requests that can only fail.
       // Mostly the 'online' event (or the alarm, if the worker slept) ends this state.
       if (!deviceOnline()) {
         resetErrGrace();
-        await commit({ isOffline: true, probeError: false, lastCheckedAt: Date.now() });
+        const nowOff = Date.now();
+        if (current()) await persistSessionState({ lastCheckedAt: nowOff, sessionStale: false });
+        await commit({ isOffline: true, probeError: false, lastCheckedAt: nowOff });
         if (stored.appSettings?.enableAutoRefresh !== false && current()) scheduleOfflineRetry(false);
         await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, true, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
         return result(cachedV4, cachedV6, true, false);
       }
 
-      const [observation, fastV6] = await Promise.all([
-        probePublicIPv4(isManual),
-        getFastPublicIPv6()
-      ]);
+      if (isManual) resetV6RestState();
+      const nowStart = Date.now();
+      const shouldProbeV6 = isManual || v6RestState.missCount < V6_REST_AFTER_MISSES || nowStart >= (v6RestState.nextProbeAt || 0);
+      const v4Promise = probePublicIPv4(isManual);
+      let v6Promise = shouldProbeV6 ? getFastPublicIPv6() : null;
+      let v6Probed = shouldProbeV6;
+
+      const observation = await v4Promise;
       if (!current()) return result(cachedV4, cachedV6, stored.isOffline === true, stored.probeError === true);
       const route = evaluateIPv4Route(observation, cachedV4, stored.routeState, stored.routeDivergence || null);
       const fastV4 = route.primary;
       const v4Held = route.held;
 
-      if (!fastV4 && !fastV6 && (!v4Held || (!observation.edge && !observation.independent))) {
+      let fastV6 = null;
+      let v6Resolved = false;
+      const noV4Answer = !fastV4 && (!v4Held || (!observation.edge && !observation.independent));
+      if (noV4Answer) {
+        // IPv6-only guard: always check IPv6 before declaring offline or provider error.
+        if (!v6Promise) {
+          resetV6RestState();
+          v6Promise = getFastPublicIPv6();
+          v6Probed = true;
+        }
+        fastV6 = await v6Promise;
+        v6Resolved = true;
+        if (!current()) return result(cachedV4, cachedV6, stored.isOffline === true, stored.probeError === true);
+      }
+
+      if (!fastV4 && !fastV6 && noV4Answer) {
         // Every provider failed. If not even a plain request gets an answer, there is no working
         // connection, although the browser may still report one (virtual network adapters, Wi-Fi
         // without internet). Otherwise the providers are the problem ("ERR"). Either way nothing
         // was learned about the routes, so the route state is left as it was.
         const isOffline = !deviceOnline() || !(await internetReachable());
         const autoEnabled = stored.appSettings?.enableAutoRefresh !== false;
+        const nowFail = Date.now();
         if (isOffline) {
           resetErrGrace();
-          await commit({ isOffline: true, probeError: false, lastCheckedAt: Date.now() });
+          if (current()) await persistSessionState({ lastCheckedAt: nowFail, sessionStale: false });
+          await commit({ isOffline: true, probeError: false, lastCheckedAt: nowFail });
           if (autoEnabled && current()) scheduleOfflineRetry();
           await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, true, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
           return result(cachedV4, cachedV6, true, false);
@@ -1310,7 +1478,8 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
 
         resetOfflineRetry();
         if (stored.isOffline === true) {
-          await chrome.storage.local.set({ isOffline: false, lastCheckedAt: Date.now() }).catch(() => {});
+          if (current()) await persistSessionState({ lastCheckedAt: nowFail });
+          await chrome.storage.local.set({ isOffline: false, lastCheckedAt: nowFail }).catch(() => {});
           if (current()) await updateToolbarDisplay(cachedV4, cachedV6, false, false).catch(() => {});
         }
         if (!errFailureStartedAt) {
@@ -1319,7 +1488,8 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
         }
         const failureDuration = Date.now() - errFailureStartedAt;
         if (!autoEnabled || isManual || failureDuration >= ERR_GRACE_MS) {
-          await commit({ isOffline: false, probeError: true, lastCheckedAt: Date.now() });
+          if (current()) await persistSessionState({ lastCheckedAt: nowFail, sessionStale: false });
+          await commit({ isOffline: false, probeError: true, lastCheckedAt: nowFail });
           if (autoEnabled && current()) scheduleErrRetry(10_000);
           await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, false, true).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
           return result(cachedV4, cachedV6, false, true);
@@ -1336,21 +1506,43 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
 
       const effectiveHeld = v4Held && !!cachedV4?.ip;
       const v4Changed = !!fastV4 && cachedV4?.ip !== fastV4.ip;
-      const v6Changed = !!fastV6 && (!cachedV6?.ip || canonicalIPv6(cachedV6.ip) !== fastV6);
+      if (v4Changed) {
+        setCfTraceV6Until(0);
+        clearNetworkCooldowns();
+        await clearProviderCooldowns();
+        resetV6RestState();
+        if (!v6Promise && !v6Resolved) {
+          v6Promise = getFastPublicIPv6();
+          v6Probed = true;
+        }
+      }
+
       const retainedV4 = effectiveHeld ? cachedV4 : null;
       const pendingV4 = fastV4
         ? (v4Changed ? { ...makePendingGeoInfo(fastV4.ip, fastV4.countryCode), vantage: fastV4.vantage } : cachedV4)
         : retainedV4;
-      const pendingV6 = fastV6 ? (v6Changed ? makePendingGeoInfo(fastV6) : cachedV6) : null;
-      const updateObj = { lastCheckedAt: Date.now() };
+      const midV6 = v4Changed ? null
+        : (v6Resolved ? (fastV6 ? (cachedV6?.ip && canonicalIPv6(cachedV6.ip) === fastV6 ? cachedV6 : makePendingGeoInfo(fastV6)) : null) : cachedV6);
+      const keepStale = wasStale && !fastV4 && !(v6Resolved && fastV6);
+      const nowChecked = Date.now();
+      if (current()) {
+        await persistSessionState(keepStale ? { lastCheckedAt: nowChecked } : { lastCheckedAt: nowChecked, sessionStale: false });
+      }
+      const updateObj = {};
       if (stored.isOffline !== false) updateObj.isOffline = false;
       if (stored.probeError !== false) updateObj.probeError = false;
       if (stored.v4Unverified !== effectiveHeld) updateObj.v4Unverified = effectiveHeld;
+      const syncLocalChecked = v4Changed || stored.isOffline === true || stored.probeError === true ||
+        (wasStale && !keepStale) || !stored.lastCheckedAt || (nowChecked - stored.lastCheckedAt >= LOCAL_CHECKED_SYNC_MS);
+      if (syncLocalChecked) updateObj.lastCheckedAt = nowChecked;
 
-      if (v4Changed || v6Changed) {
-        // Shown at once ("Locating…"); the change alerts follow once the new location is known.
-        await commit({ ...updateObj, latestV4Info: pendingV4, latestV6Info: pendingV6, routeState: route.state });
-        await withTimeout(current() && updateToolbarDisplay(pendingV4, pendingV6, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
+      // Commit IPv4 immediately mid-probe (non-blocking w.r.t. IPv6) and clear stale IPv6 on v4Changed
+      // so switching from dual-stack VPN to IPv4-only VPN never flashes a false Split Route.
+      if (v4Changed || (wasStale && !keepStale) || stored.isOffline === true || stored.probeError === true) {
+        const midPatch = { ...updateObj, latestV4Info: pendingV4, routeState: route.state };
+        if (v4Changed && cachedV6) midPatch.latestV6Info = null;
+        await commit(midPatch);
+        await withTimeout(current() && updateToolbarDisplay(pendingV4, midV6, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
       }
 
       // Geolocate alternate routes when first confirmed, and retry missing metadata on the same
@@ -1366,64 +1558,104 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
       const keepComplete = (cached, info) => cached && !cached.pending && !geoIncomplete(cached) && geoIncomplete(info)
         ? { ...cached, updatedAt: Date.now() } : info;
       const geoV4 = (async () => {
-          if (!fastV4) {
-            // A held IP may still be an unfinished placeholder from an interrupted probe.
-            if (!retainedV4?.pending) return retainedV4;
-            const info = await getGeoLocation(retainedV4.ip, retainedV4.countryCode);
-            return { ...info, vantage: retainedV4.vantage };
-          }
-          const age = Date.now() - (cachedV4?.updatedAt || 0);
-          const needsEnrichment = v4Changed || !cachedV4?.updatedAt || cachedV4.pending === true ||
-            (geoIncomplete(cachedV4) && (age >= GEO_RETRY_INTERVAL_MS || isManual)) ||
-            (forceRefresh && age >= MANUAL_GEO_REFRESH_MS);
-          // The memory cache serves a new or unfinished IP; retries and manual refreshes ask again.
-          const useCache = v4Changed || cachedV4?.pending === true;
-          let info = needsEnrichment ? await getGeoLocation(fastV4.ip, fastV4.countryCode, useCache) : cachedV4;
-          if (needsEnrichment && !v4Changed) info = keepComplete(cachedV4, info);
-          return info && info.vantage !== fastV4.vantage ? { ...info, vantage: fastV4.vantage } : info;
-        })();
-      const geoV6 = (async () => {
-          if (!fastV6) return null;
-          const age = Date.now() - (cachedV6?.updatedAt || 0);
-          const needsEnrichment = v6Changed || !cachedV6?.updatedAt || cachedV6.pending === true ||
-            (geoIncomplete(cachedV6) && (age >= GEO_RETRY_INTERVAL_MS || isManual)) ||
-            (forceRefresh && age >= MANUAL_GEO_REFRESH_MS);
-          if (!needsEnrichment) return cachedV6;
-          const info = await getGeoLocation(fastV6, '', v6Changed || cachedV6?.pending === true);
-          return v6Changed ? info : keepComplete(cachedV6, info);
-        })();
+        if (!fastV4) {
+          // A held IP may still be an unfinished placeholder from an interrupted probe.
+          if (!retainedV4?.pending) return retainedV4;
+          const info = await getGeoLocation(retainedV4.ip, retainedV4.countryCode);
+          return { ...info, vantage: retainedV4.vantage };
+        }
+        const age = Date.now() - (cachedV4?.updatedAt || 0);
+        const needsEnrichment = v4Changed || !cachedV4?.updatedAt || cachedV4.pending === true ||
+          (geoIncomplete(cachedV4) && (age >= GEO_RETRY_INTERVAL_MS || isManual)) ||
+          (forceRefresh && age >= MANUAL_GEO_REFRESH_MS);
+        // The memory cache serves a new or unfinished IP; retries and manual refreshes ask again.
+        const useCache = v4Changed || cachedV4?.pending === true;
+        let info = needsEnrichment ? await getGeoLocation(fastV4.ip, fastV4.countryCode, useCache) : cachedV4;
+        if (needsEnrichment && !v4Changed) info = keepComplete(cachedV4, info);
+        return info && info.vantage !== fastV4.vantage ? { ...info, vantage: fastV4.vantage } : info;
+      })();
       const geoAlts = Promise.all(altsNeedingGeo.map(alt => getGeoLocation(alt.ip).catch(() => null)));
+
+      // IPv6 finishes concurrently under the same probeGeneration while IPv4 updates immediately.
+      let v6StageDone = false;
+      const v6Stage = (async () => {
+        const ip6 = v6Resolved ? fastV6 : (v6Promise ? await v6Promise : null);
+        if (!current()) {
+          v6StageDone = true;
+          return { finalV6: cachedV6, v6Changed: false, v6Notice: null };
+        }
+        if (v6Probed) {
+          if (ip6) {
+            resetV6RestState();
+          } else {
+            const nextMisses = (v6RestState.missCount || 0) + 1;
+            setV6RestState(nextMisses, nextMisses >= V6_REST_AFTER_MISSES ? Date.now() + V6_REST_INTERVAL_MS : 0);
+          }
+        }
+        if (!ip6) {
+          if (stored.pendingV6Notice && (stored.pendingV6Notice.from === stored.pendingV6Notice.to || stored.appSettings?.notifyIPv6 === false)) {
+            await commit({ pendingV6Notice: null });
+          }
+          const keepV6 = (!v6Probed || (!v4Changed && !isManual && v6RestState.missCount < V6_MISSES_TO_DROP)) && !!cachedV6?.ip;
+          v6StageDone = true;
+          return { finalV6: keepV6 ? cachedV6 : null, v6Changed: false, v6Notice: null };
+        }
+        if (keepStale) await persistSessionState({ lastCheckedAt: Date.now(), sessionStale: false });
+        const changed6 = !cachedV6?.ip || canonicalIPv6(cachedV6.ip) !== ip6;
+        const pending6 = changed6 ? makePendingGeoInfo(ip6) : cachedV6;
+        if (changed6) {
+          await commit({ ...updateObj, latestV6Info: pending6, routeState: route.state });
+        }
+        const age = Date.now() - (cachedV6?.updatedAt || 0);
+        const needsEnrichment = changed6 || !cachedV6?.updatedAt || cachedV6.pending === true ||
+          (geoIncomplete(cachedV6) && (age >= GEO_RETRY_INTERVAL_MS || isManual)) ||
+          (forceRefresh && age >= MANUAL_GEO_REFRESH_MS);
+        const geoPromise6 = needsEnrichment
+          ? getGeoLocation(ip6, '', changed6 || cachedV6?.pending === true).then(info => (changed6 ? info : keepComplete(cachedV6, info)))
+          : Promise.resolve(cachedV6);
+        const alert6 = await withTimeout(geoPromise6, NOTIFY_GEO_WAIT_MS, () => pending6);
+        let notice6 = null;
+        if (current()) {
+          // IPv6: compared with the last address seen, even if IPv6 was briefly absent in between.
+          const v6From = cachedV6?.ip ? canonicalIPv6(cachedV6.ip) : (stored.lastKnownV6Ip ? canonicalIPv6(stored.lastKnownV6Ip) : null);
+          notice6 = changed6 && v6From && v6From !== ip6
+            ? { from: stored.pendingV6Notice?.from || v6From, to: ip6 }
+            : (stored.pendingV6Notice || null);
+          if (notice6) {
+            const superseded = alert6?.ip !== notice6.to;
+            if (notice6.from === notice6.to || superseded || stored.appSettings?.notifyIPv6 === false) {
+              notice6 = null;
+              if (stored.pendingV6Notice) await commit({ pendingV6Notice: null });
+            } else if (alert6?.ip === notice6.to) {
+              const delivered = await sendIPChangeNotification('IPv6', notice6.from, alert6);
+              notice6 = delivered ? null : notice6;
+              await commit({ pendingV6Notice: notice6 });
+            }
+          }
+        }
+        const final6 = await geoPromise6;
+        v6StageDone = true;
+        return { finalV6: final6, v6Changed: changed6, v6Notice: notice6 };
+      })();
 
       // Change alerts carry the new country when geolocation answers within NOTIFY_GEO_WAIT_MS;
       // a slow lookup must not delay the alert itself.
-      const [alertV4, alertV6] = await Promise.all([
-        withTimeout(geoV4, NOTIFY_GEO_WAIT_MS, () => pendingV4),
-        withTimeout(geoV6, NOTIFY_GEO_WAIT_MS, () => pendingV6)
-      ]);
-      let v6Notice = null;
+      const alertV4 = await withTimeout(geoV4, NOTIFY_GEO_WAIT_MS, () => pendingV4);
+      if (current() && route.notify && await sendIPChangeNotification('IPv4', route.notify.from, alertV4)) {
+        route.state.announcedIp = route.notify.to;
+      }
+      const finalV4 = await geoV4;
       if (current()) {
-        // IPv6: compared with the last address seen, even if IPv6 was briefly absent in between.
-        const v6From = cachedV6?.ip ? canonicalIPv6(cachedV6.ip) : (stored.lastKnownV6Ip ? canonicalIPv6(stored.lastKnownV6Ip) : null);
-        v6Notice = v6Changed && v6From && v6From !== fastV6
-          ? { from: stored.pendingV6Notice?.from || v6From, to: fastV6 }
-          : (stored.pendingV6Notice || null);
-        if (v6Notice) {
-          const superseded = !!fastV6 && alertV6?.ip !== v6Notice.to;
-          if (v6Notice.from === v6Notice.to || superseded || stored.appSettings?.notifyIPv6 === false) {
-            v6Notice = null;
-            if (stored.pendingV6Notice) await commit({ pendingV6Notice: null });
-          } else if (fastV6 && alertV6?.ip === v6Notice.to) {
-            const delivered = await sendIPChangeNotification('IPv6', v6Notice.from, alertV6);
-            v6Notice = delivered ? null : v6Notice;
-            await commit({ pendingV6Notice: v6Notice });
-          }
-        }
-        // announcedIp advances only after delivery, so a throttled alert is retried.
-        if (route.notify && await sendIPChangeNotification('IPv4', route.notify.from, alertV4)) {
-          route.state.announcedIp = route.notify.to;
+        const v4Code = normalizeCountryCode(finalV4?.countryCode);
+        if (v4Code && finalV4.ip === route.state.announcedIp) await rememberAnnouncedCountry('IPv4', v4Code);
+        if (!v6StageDone && (v4Changed || JSON.stringify(cachedV4) !== JSON.stringify(finalV4))) {
+          await commit({ ...updateObj, latestV4Info: finalV4, routeState: route.state });
+          await withTimeout(current() && updateToolbarDisplay(finalV4, midV6, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
         }
       }
-      const [finalV4, finalV6, altGeos] = await Promise.all([geoV4, geoV6, geoAlts]);
+
+      const [{ finalV6, v6Changed, v6Notice }, altGeos] = await Promise.all([v6Stage, geoAlts]);
+      if (!current()) return result(finalV4, finalV6);
 
       altsNeedingGeo.forEach((alt, i) => {
         const geo = altGeos[i];
@@ -1439,10 +1671,9 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
       if (!sameRouteState(route.state, stored.routeState) || v4Changed || v6Changed) updateObj.routeState = route.state;
       if (JSON.stringify(divergence || null) !== JSON.stringify(stored.routeDivergence || null)) updateObj.routeDivergence = divergence;
       if (finalV6?.ip && finalV6.ip !== stored.lastKnownV6Ip) updateObj.lastKnownV6Ip = finalV6.ip;
+      if (v6Changed) updateObj.lastCheckedAt = Date.now();
       // The announced address's country, once known: the "from" of the next country-change alert.
       if (current()) {
-        const v4Code = normalizeCountryCode(finalV4?.countryCode);
-        if (v4Code && finalV4.ip === route.state.announcedIp) await rememberAnnouncedCountry('IPv4', v4Code);
         const v6Code = normalizeCountryCode(finalV6?.countryCode);
         if (v6Code && !v6Notice) await rememberAnnouncedCountry('IPv6', v6Code);
       }
@@ -1457,6 +1688,7 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
   })();
   // Watchdog: a probe that hangs anywhere must not block every later check.
   const probe = withTimeout(work, PROBE_WATCHDOG_MS, async () => {
+    if (generation === probeGeneration) probeGeneration++;
     const saved = await chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError']);
     return { v4Info: saved.latestV4Info || null, v6Info: saved.latestV6Info || null, isOffline: saved.isOffline === true, probeError: saved.probeError === true };
   }).finally(() => {
@@ -1505,18 +1737,38 @@ async function applyPrivacyShieldNow() {
 }
 
 /* ---------- Fast change detection (Serverless Watcher) ----------
- * Periodically queries Cloudflare's trace endpoint every WATCH_INTERVAL_MS (3 s) while the user
+ * Periodically queries a lightweight IP/trace signal every WATCH_INTERVAL_MS (3 s) while the user
  * is actively using the computer, without keeping an open socket or contacting any developer-operated
- * server. Calling an extension API (chrome.idle.queryState) each tick keeps the background service
- * worker alive in Chrome MV3 without needing a persistent socket. When idle or locked, the loop pauses
- * so the worker can sleep; the 30-second alarm continues. When the user becomes active again, the
- * watcher resumes.
+ * server. Cloudflare trace is always preferred unless it is cooling down or returning IPv6 on a
+ * dual-stack network (in which case the watcher switches to 1 request/tick on ipv4.icanhazip.com).
+ * Calling an extension API (chrome.idle.queryState) each tick keeps the background service worker
+ * aware of user activity. When idle or locked, the loop pauses so the worker can sleep; the
+ * 30-second alarm continues. When the user becomes active again, the watcher resumes.
  */
-const WATCHER_TRACE_URLS = [
-  'https://cloudflare.com/cdn-cgi/trace',
+const WATCHER_CF_TRACE_URL = 'https://cloudflare.com/cdn-cgi/trace';
+const WATCHER_CF_V4_URL = 'https://ipv4.icanhazip.com';
+const WATCHER_FALLBACK_URLS = [
   'https://v4.ident.me',
   'https://ipv4.seeip.org'
 ];
+
+function parseWatcherTrace(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const ipMatch = text.match(/^ip=([^\r\n]+)/m);
+  const locMatch = text.match(/^loc=([^\r\n]+)/m);
+  let ip = ipMatch ? ipMatch[1].trim() : text.trim();
+  if (!isValidIPv4(ip) && !isValidIPv6(ip)) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.ip === 'string') ip = parsed.ip.trim();
+    } catch (e) {}
+  }
+  if (!isValidIPv4(ip) && !isValidIPv6(ip)) return null;
+  return {
+    ip,
+    loc: locMatch && locMatch[1] ? normalizeCountryCode(locMatch[1].trim()) : ''
+  };
+}
 
 async function queryIdleState(seconds) {
   if (!chrome.idle?.queryState) return 'active';
@@ -1531,6 +1783,8 @@ async function queryIdleState(seconds) {
 
 async function runWatcherTick() {
   const cGen = clearGeneration;
+  // Avoid firing a duplicate request while a full probe is already running (e.g. startup/install).
+  if (activeProbePromise) return;
   // While active, queries idle state to detect whether the user is active or away. In modern
   // Chromium (120+), the service worker is governed by Chrome's lifecycle and alarms ensure
   // ongoing 30s checks even after the worker sleeps; the 3s watcher loop runs while the worker is active.
@@ -1548,63 +1802,50 @@ async function runWatcherTick() {
     return;
   }
 
-  await providerCooldownReady;
+  await Promise.all([providerCooldownReady, sessionStateReady]);
   const now = Date.now();
+  // Strictly 1 primary signal per 3s tick: switch from cloudflare.com trace to IPv4-only
+  // ipv4.icanhazip.com when dual-stack IPv6 was detected on cloudflare.com.
+  const primaryUrl = now < cfTraceV6Until ? WATCHER_CF_V4_URL : WATCHER_CF_TRACE_URL;
+  const orderedUrls = [primaryUrl, ...WATCHER_FALLBACK_URLS];
   const candidates = [];
-  for (let i = 0; i < WATCHER_TRACE_URLS.length; i++) {
-    const index = (watcherTraceIndex + i) % WATCHER_TRACE_URLS.length;
-    const candidate = WATCHER_TRACE_URLS[index];
-    const origin = new URL(candidate).origin;
-    if (!isOriginCoolingDown(origin)) candidates.push({ url: candidate, index });
+  for (const url of orderedUrls) {
+    const origin = new URL(url).origin;
+    if (!isOriginCoolingDown(origin)) candidates.push({ url, origin });
   }
   if (!candidates.length) return;
 
-  let traceText = null;
+  let parsedTrace = null;
   const failedOrigins = [];
-  let successfulIndex = -1;
+  let successfulOrigin = null;
 
   for (const item of candidates) {
-    const origin = new URL(item.url).origin;
     try {
       const res = await fetchWithTimeout(item.url, {}, 2000);
       if (cGen !== clearGeneration) return;
       if (res?.ok) {
-        traceText = await res.text();
-        successfulIndex = item.index;
-        break;
+        const parsed = parseWatcherTrace(await res.text());
+        if (parsed) {
+          parsedTrace = parsed;
+          successfulOrigin = item.origin;
+          break;
+        }
       }
-      failedOrigins.push(origin);
+      failedOrigins.push(item.origin);
     } catch (e) {
-      failedOrigins.push(origin);
+      failedOrigins.push(item.origin);
     }
   }
 
-  if (successfulIndex >= 0) {
-    watcherTraceIndex = successfulIndex;
+  if (successfulOrigin) {
+    resetNetworkCooldown(successfulOrigin);
     for (const origin of failedOrigins) {
-      markNetworkCooldown(origin, 10 * 60_000);
+      markNetworkCooldown(origin);
     }
-  } else {
-    traceText = null;
   }
 
-  let traceIp = null;
-  let traceLoc = '';
-  if (traceText) {
-    const ipMatch = traceText.match(/^ip=([^\r\n]+)/m);
-    const locMatch = traceText.match(/^loc=([^\r\n]+)/m);
-    let ip = ipMatch ? ipMatch[1].trim() : traceText.trim();
-    if (!isValidIPv4(ip) && !isValidIPv6(ip)) {
-      try {
-        const parsed = JSON.parse(traceText);
-        if (parsed && typeof parsed.ip === 'string') ip = parsed.ip.trim();
-      } catch (e) {}
-    }
-    if (isValidIPv4(ip) || isValidIPv6(ip)) {
-      traceIp = ip;
-      traceLoc = locMatch && locMatch[1] ? normalizeCountryCode(locMatch[1].trim()) : '';
-    }
-  }
+  const traceIp = parsedTrace ? parsedTrace.ip : null;
+  const traceLoc = parsedTrace ? parsedTrace.loc : '';
 
   const stored = await chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError', 'v4Unverified']);
   if (cGen !== clearGeneration) return;
@@ -1619,7 +1860,11 @@ async function runWatcherTick() {
     traceSucceededOnce = true;
     traceFailureTriggered = false;
     const isV6 = traceIp.includes(':');
-    if (!isV6) cfTraceV6Until = 0;
+    if (isV6 && successfulOrigin === 'https://cloudflare.com') {
+      setCfTraceV6Until(now + CF_TRACE_V6_SKIP_MS);
+    } else if (!isV6 && successfulOrigin === 'https://cloudflare.com') {
+      setCfTraceV6Until(0);
+    }
     const ip = isV6 ? canonicalIPv6(traceIp) : traceIp;
     const shown = isV6 ? stored.latestV6Info : stored.latestV4Info;
     const shownIp = shown?.ip ? (isV6 ? canonicalIPv6(shown.ip) : shown.ip) : null;
@@ -1646,10 +1891,14 @@ async function runWatcherTick() {
     const isV6Trace = !!traceIp && traceIp.includes(':');
     fetchAllBackgroundLocations(true).then((res) => {
       if (!expectedIp || isV6Trace) return;
-      if (res?.v4Info?.vantage !== 'edge' && lastTraceKey === key && res?.v4Info?.ip !== expectedIp) {
+      // Clear only when the probe failed or still shows a different IP (including held edge IP),
+      // never merely because Cloudflare's loc differs from GeoIP countryCode for the same IP.
+      if (lastTraceKey === key && (res?.probeError || res?.isOffline || res?.v4Info?.ip !== expectedIp)) {
         lastTraceKey = '';
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (lastTraceKey === key) lastTraceKey = '';
+    });
   }
 }
 
@@ -1685,10 +1934,10 @@ function fastDetectionEnabled(settings) {
   return settings?.enableFastDetection !== false && settings?.enableAutoRefresh !== false;
 }
 
-async function syncWatcher() {
+async function syncWatcher(delayMs = 0) {
   const { appSettings } = await chrome.storage.local.get('appSettings');
   if (fastDetectionEnabled(appSettings)) {
-    startWatcher();
+    startWatcher(delayMs);
   } else {
     stopWatcher();
   }
@@ -1780,7 +2029,7 @@ async function syncReviewPromptState() {
 // watcher); these events add only what is specific to them.
 chrome.runtime.onInstalled.addListener((details) => {
   syncReviewPromptState().catch(() => {});
-  syncWatcher().catch(() => {});
+  syncWatcher(WATCH_INTERVAL_MS).catch(() => {});
   if (details?.reason === 'install') {
     fetchAllBackgroundLocations(true).catch(() => {});
   } else {
@@ -1794,7 +2043,12 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  syncWatcher().catch(() => {});
+  persistSessionState({ sessionStale: true }).then(() => {
+    chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError'], (res) => {
+      updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, res.isOffline || false, res.probeError === true).catch(() => {});
+    });
+  });
+  syncWatcher(WATCH_INTERVAL_MS).catch(() => {});
   autoChecksEnabled().then(on => {
     if (on) return fetchAllBackgroundLocations(true);
     if (deviceOnline()) {
@@ -1820,10 +2074,12 @@ const IP_DATA_KEYS = ['latestV4Info', 'latestV6Info', 'routeState', 'routeDiverg
 async function clearStoredIpData() {
   clearGeneration++;
   probeGeneration++; // a check still running must not write its result back
-  await providerCooldownReady;
+  await Promise.all([providerCooldownReady, sessionStateReady]);
   resetErrGrace();
   resetOfflineRetry();
   cfTraceV6Until = 0;
+  v6RestState.missCount = 0;
+  v6RestState.nextProbeAt = 0;
   lastTraceKey = '';
   lastUnverifiedWatcherAt = 0;
   traceSucceededOnce = false;
@@ -1832,7 +2088,7 @@ async function clearStoredIpData() {
   await chrome.storage.session?.clear().catch(() => {});
   geoMemoryCache.clear();
   for (const key of Object.keys(providerCooldowns)) delete providerCooldowns[key];
-  clearNetworkCooldowns();
+  for (const key of Object.keys(networkCooldowns)) delete networkCooldowns[key];
   appliedToolbarKey = '';
   activeProbePromise = null;
   queuedForceProbePromise = null;
@@ -1945,16 +2201,17 @@ try {
   const lang = chrome.i18n?.getUILanguage?.() || '';
   chrome.runtime.setUninstallURL?.(`https://slmn-labs.github.io/leakhalo/bye.html?v=${encodeURIComponent(chrome.runtime.getManifest().version)}&l=${encodeURIComponent(lang)}`)?.catch?.(() => {});
 } catch (e) {}
-syncWatcher().catch(() => {});
+syncWatcher(WATCH_INTERVAL_MS).catch(() => {});
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area === 'local' && changes.appSettings) syncWatcher().catch(() => {});
 });
 // Network events: back online, reconnect and check right away; offline, show it right away.
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
   self.addEventListener('online', () => {
-    cfTraceV6Until = 0;
+    setCfTraceV6Until(0);
     clearNetworkCooldowns();
-    syncWatcher().catch(() => {});
+    resetV6RestState();
+    syncWatcher(WATCH_INTERVAL_MS).catch(() => {});
     resetOfflineRetry();
     resetErrGrace();
     autoChecksEnabled().then(async (on) => {

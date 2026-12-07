@@ -61,6 +61,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const REVIEW_REPROMPT_DELAY_MS = 60 * 24 * 60 * 60 * 1000;
   const REVIEW_REPROMPT_MIN_OPENS = 10;
   const REVIEW_MAX_DISMISSALS = 2;
+  const STALE_RESULT_MS = 180_000;
+
+  function isDisplayStale(sessionStale, lastCheckedAt, now = Date.now()) {
+    if (sessionStale === true) return true;
+    return typeof lastCheckedAt === 'number' && lastCheckedAt > 0 && (now - lastCheckedAt > STALE_RESULT_MS);
+  }
 
   let sessionReviewState = null;
   let lastConnectionHealthy = false;
@@ -508,7 +514,6 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (!pending && data.connectionType && data.connectionType !== 'Unknown') {
       const rawType = data.connectionType.toLowerCase();
       const typeClass = rawType.includes('data') ? 'datacenter'
-        : rawType.includes('resid') ? 'residential'
         : rawType.includes('vpn') ? 'vpn'
         : rawType.includes('mobi') ? 'mobile'
         : 'datacenter';
@@ -862,7 +867,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const route = d && Array.isArray(d.alts)
       ? `${normalizeVal(d.primaryIp)}|${normalizeVal(d.primarySource)}|${d.alts.map(alt => `${normalizeVal(alt.source)}:${normalizeVal(alt.ip)}:${normalizeVal(alt.geo?.countryCode)}:${normalizeVal(alt.geo?.country)}`).join(',')}`
       : 'none';
-    return `${v4}__${v6}__${settings}__${res.isOffline === true}__${res.probeError === true}__${res.shieldEffective === true}__${route}__${res.v4Unverified === true}`;
+    return `${v4}__${v6}__${settings}__${res.isOffline === true}__${res.probeError === true}__${res.shieldEffective === true}__${route}__${res.v4Unverified === true}__${res.isStale === true}`;
   }
 
   // Shows when the IP was last checked (every ~3 s while the popup is open), not when the
@@ -897,7 +902,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function isHealthyForReview(res) {
-    if (!res || res.isOffline === true || res.probeError === true || res.v4Unverified === true) return false;
+    if (!res || res.isOffline === true || res.probeError === true || res.v4Unverified === true || res.isStale === true) return false;
     const hasV4 = !!(res.latestV4Info?.ip && res.latestV4Info.pending !== true);
     const hasV6 = !!(res.latestV6Info?.ip && res.latestV6Info.pending !== true);
     return hasV4 || hasV6;
@@ -969,6 +974,13 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     });
 
+    reviewActionBtn.addEventListener('auxclick', (e) => {
+      if (e?.button !== 1 || !sessionReviewState) return;
+      sessionReviewState = { ...sessionReviewState, completed: true };
+      reviewNudge.style.display = 'none';
+      chrome.storage.local.set({ reviewPrompt: sessionReviewState });
+    });
+
     reviewDismissBtn.addEventListener('click', () => {
       if (!sessionReviewState) return;
       sessionReviewState = {
@@ -983,20 +995,38 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  function readPopupState(callback) {
+    chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'appSettings', 'isOffline', 'probeError', 'shieldEffective', 'routeDivergence', 'v4Unverified', 'lastCheckedAt'], (localRes) => {
+      const base = (chrome.runtime.lastError || !localRes) ? {} : localRes;
+      const done = (sessRes) => {
+        const sess = sessRes && typeof sessRes === 'object' ? sessRes : {};
+        const effectiveCheckedAt = typeof sess.lastCheckedAt === 'number' ? sess.lastCheckedAt : base.lastCheckedAt;
+        const isOffline = base.isOffline === true;
+        const isStale = !isOffline && base.probeError !== true && isDisplayStale(sess.sessionStale, effectiveCheckedAt);
+        callback({ ...base, lastCheckedAt: effectiveCheckedAt, sessionStale: sess.sessionStale === true, isStale });
+      };
+      if (chrome.storage.session?.get) {
+        Promise.resolve(chrome.storage.session.get(['lastCheckedAt', 'sessionStale'])).then(done).catch(() => done({}));
+      } else {
+        done({});
+      }
+    });
+  }
+
   function loadData(forceRender = false, forceAudit = false) {
     if (!hasRenderedOnce) {
       loader.style.display = 'flex';
       content.style.display = 'none';
     }
 
-    chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'appSettings', 'isOffline', 'probeError', 'shieldEffective', 'routeDivergence', 'v4Unverified', 'lastCheckedAt'], (res) => {
-      if (chrome.runtime.lastError || !res) res = {};
+    readPopupState((res) => {
       const currentFingerprint = computeFingerprint(res);
 
       if (hasRenderedOnce && !forceRender && currentFingerprint === lastRenderedFingerprint) {
         lastConnectionHealthy = isHealthyForReview(res);
         renderReviewNudge();
-        updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
+        if (res.isStale && lastUpdatedTime) lastUpdatedTime.innerText = 'Checking…';
+        else updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
         return;
       }
 
@@ -1004,12 +1034,15 @@ document.addEventListener('DOMContentLoaded', () => {
       hasRenderedOnce = true;
 
       const isOffline = res.isOffline === true;
+      const isStale = res.isStale === true;
       maskIps = pendingMaskIp !== null ? pendingMaskIp : (res.appSettings?.maskIp === true);
       showTimeZone = res.appSettings?.showTimeZone === true;
       maskToggleBtn?.setAttribute('aria-pressed', String(maskIps));
       if (maskToggleBtn) maskToggleBtn.title = maskIps ? 'Show IP addresses' : 'Hide IP addresses (for screenshots)';
       maskToggleBtn?.setAttribute('aria-label', maskIps ? 'Show IP addresses' : 'Hide IP addresses');
       const isPaused = res.appSettings?.enableAutoRefresh === false;
+      const displayV4 = isStale ? null : (res.latestV4Info || null);
+      const displayV6 = isStale ? null : (res.latestV6Info || null);
       const pulseDot = document.querySelector('.pulse-dot');
       const subbarLabel = document.querySelector('.subbar-label');
       if (isOffline) {
@@ -1018,6 +1051,9 @@ document.addEventListener('DOMContentLoaded', () => {
       } else if (res.probeError) {
         if (pulseDot) pulseDot.className = 'pulse-dot offline';
         if (subbarLabel) subbarLabel.innerText = 'Unable to verify network';
+      } else if (isStale) {
+        if (pulseDot) pulseDot.className = isPaused ? 'pulse-dot pending' : 'pulse-dot';
+        if (subbarLabel) subbarLabel.innerText = isPaused ? 'Auto-check paused' : 'Checking network';
       } else if (res.v4Unverified && res.latestV4Info) {
         if (pulseDot) pulseDot.className = 'pulse-dot pending';
         if (subbarLabel) subbarLabel.innerText = 'Verifying IPv4…';
@@ -1032,15 +1068,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (subbarLabel) subbarLabel.innerText = 'Live Monitor';
       }
 
-      renderIPv4(res.latestV4Info || null, isOffline, res.probeError === true, !!res.latestV6Info, res.v4Unverified === true);
-      const checking = !isOffline && !res.probeError && !res.latestV4Info && !res.latestV6Info;
-      renderIPv6(res.latestV6Info || null, isOffline, checking, res.probeError === true, res.latestV4Info || null);
+      renderIPv4(displayV4, isOffline, res.probeError === true, !!displayV6, !isStale && res.v4Unverified === true);
+      const checking = !isOffline && !res.probeError && (isStale || (!displayV4 && !displayV6));
+      renderIPv6(displayV6, isOffline, checking, res.probeError === true, displayV4);
       applySettings(res.appSettings || {});
-      checkSplitRouting(isOffline || res.probeError ? null : res.latestV4Info,
-        isOffline || res.probeError ? null : res.latestV6Info, res.v4Unverified === true);
+      checkSplitRouting(isOffline || res.probeError || isStale ? null : displayV4,
+        isOffline || res.probeError || isStale ? null : displayV6, !isStale && res.v4Unverified === true);
       // The split-route card is opt-in (Settings); detection still keeps the main IP stable.
       const showRouteWarning = res.appSettings?.warnRouteDivergence === true;
-      renderRouteDivergence(isOffline || res.probeError || !showRouteWarning ? null : res.routeDivergence, res.latestV4Info);
+      renderRouteDivergence(isOffline || res.probeError || isStale || !showRouteWarning ? null : res.routeDivergence, displayV4);
 
       if (!isTogglingShield) {
         const isShieldActive = res.appSettings ? res.appSettings.enableAntiLeakShield !== false : true;
@@ -1048,10 +1084,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       // Without a fresh, verified public IP a WebRTC candidate cannot be judged as a leak.
-      const unverified = isOffline || res.probeError === true || res.v4Unverified === true;
-      runSecurityAudit(res.latestV4Info, res.latestV6Info, res.appSettings, res.shieldEffective, unverified, forceAudit);
+      const unverified = isOffline || res.probeError === true || isStale || res.v4Unverified === true;
+      runSecurityAudit(displayV4, displayV6, res.appSettings, res.shieldEffective, unverified, forceAudit);
 
-      updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
+      if (isStale && lastUpdatedTime) lastUpdatedTime.innerText = 'Checking…';
+      else updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
       lastConnectionHealthy = isHealthyForReview(res);
       renderReviewNudge();
 
@@ -1107,6 +1144,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && (changes.latestV4Info || changes.latestV6Info || changes.appSettings || changes.isOffline || changes.probeError || changes.shieldEffective || changes.routeDivergence || changes.v4Unverified || changes.lastCheckedAt)) {
+      loadData(false);
+    } else if (area === 'session' && (changes.lastCheckedAt || changes.sessionStale)) {
       loadData(false);
     }
   });

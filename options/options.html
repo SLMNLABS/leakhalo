@@ -43,7 +43,7 @@
           <a href="#about" class="nav-item" draggable="false"><span class="nav-number" aria-hidden="true">04</span> Data &amp; About</a>
         </nav>
         <div class="sidebar-footer">
-          <span>Zero telemetry · Local storage only</span>
+          <span>No browsing telemetry · Local storage only</span>
         </div>
       </aside>
 
@@ -173,10 +173,10 @@
             <input type="checkbox" id="setAutoRefresh" class="switch" role="switch">
           </label>
 
-          <label class="setting-row" id="fastDetectionRow" data-search="instant change detection 3s watcher vpn disconnects cloudflare trace">
+          <label class="setting-row" id="fastDetectionRow" data-search="instant change detection 3s watcher vpn disconnects cloudflare trace multi-cloud fallback">
             <span class="setting-copy">
               <span class="setting-title">Instant change detection (3s Watcher)</span>
-              <span class="setting-description">Checks Cloudflare trace while active to detect VPN drops in ~3 seconds. Pauses when idle.</span>
+              <span class="setting-description">Checks a lightweight multi-cloud signal (Cloudflare with automatic fallback) while active to detect VPN drops in ~3 seconds. Pauses when idle.</span>
             </span>
             <input type="checkbox" id="setFastDetection" class="switch" role="switch">
           </label>
@@ -261,7 +261,7 @@
             </span>
             <span class="theme-switch" role="radiogroup" aria-labelledby="themeLabel">
               <label>
-                <input type="radio" name="optionsTheme" value="light" checked>
+                <input type="radio" name="optionsTheme" value="light">
                 <span>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
                   Light
@@ -275,7 +275,7 @@
                 </span>
               </label>
               <label>
-                <input type="radio" name="optionsTheme" value="system">
+                <input type="radio" name="optionsTheme" value="system" checked>
                 <span>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
                   System

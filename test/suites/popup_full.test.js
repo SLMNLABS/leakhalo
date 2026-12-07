@@ -387,7 +387,7 @@ test('popup.js mask IPv6, paused background, time zone mismatch, connection tags
     clock,
     initialLocal: {
       latestV4Info: {
-        ip: '198.51.100.1', countryCode: 'US', country: 'United States', connectionType: 'Residential',
+        ip: '198.51.100.1', countryCode: 'US', country: 'United States', connectionType: 'VPN / Relay',
         timezone: 'Asia/Tokyo', updatedAt: Date.now() - 30_000
       },
       latestV6Info: {
@@ -420,8 +420,10 @@ test('popup.js mask IPv6, paused background, time zone mismatch, connection tags
   assert.equal(h.document.querySelector('.subbar-label').innerText, 'Background Paused');
 
   // Connection type tags
-  assert.equal(h.document.getElementById('v4TypeTag').innerText, 'Residential');
+  assert.equal(h.document.getElementById('v4TypeTag').innerText, 'VPN / Relay');
+  assert.equal(h.document.getElementById('v4TypeTag').className, 'type-tag vpn');
   assert.equal(h.document.getElementById('v6TypeTag').innerText, 'Mobile');
+  assert.equal(h.document.getElementById('v6TypeTag').className, 'type-tag mobile');
 
   // Click settings icon -> fallback to tabs.create when openOptionsPage missing
   h.document.getElementById('settingsToggleBtn').click();
@@ -853,6 +855,94 @@ test('Route divergence flag fallback and forceCheckTimer debounce', async () => 
   await clock.flush();
   assert.equal(sentCheckMessages.length, 2, 'Second forced check executed after debounce timer');
   assert.equal(sentCheckMessages[1].force, true);
+
+  clock.clearAll();
+});
+
+test('v1.3.3 popup.js storage.session sync, sessionStale checking state, paused startup refresh, auxclick middle-click review, and session fallback', async () => {
+  const clock = createClock();
+  const DAY_MS = 86400 * 1000;
+  const now = clock.now();
+  const [cMaj, cMin] = MANIFEST.version.split('.').map(Number);
+  const currentMinor = `${cMaj}.${cMin}`;
+
+  // 1. sessionStale hides yesterday's IP/flag, shows checking/paused state, hides review nudge, and clears live via area === 'session'
+  const hStale = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.22', countryCode: 'DE', country: 'Germany', city: 'Berlin', connectionType: 'Unknown' },
+      latestV6Info: { ip: '2001:db8::1', countryCode: 'US', country: 'United States' },
+      routeDivergence: { primaryIp: '198.51.100.22', primarySource: 'Cloudflare', alts: [{ source: 'ipify', ip: '203.0.113.5' }] },
+      appSettings: { enableAutoRefresh: false, warnRouteDivergence: true },
+      shieldEffective: true,
+      reviewPrompt: { installedAt: now - 10 * DAY_MS, trackedMinor: currentMinor, opensInMinor: 8, dismissCount: 0, completed: false }
+    },
+    initialSession: {
+      sessionStale: true,
+      lastCheckedAt: now - 3600_000
+    }
+  });
+  await hStale.init();
+  assert.equal(hStale.document.getElementById('v4Country').innerText, 'Checking...');
+  assert.equal(hStale.document.getElementById('v4Ip').innerText, 'Checking network');
+  assert.equal(hStale.document.getElementById('v4FlagImg').src, '/assets/icons/icon48.png');
+  assert.equal(hStale.document.querySelector('.subbar-label').innerText, 'Auto-check paused');
+  assert.equal(hStale.document.getElementById('lastUpdatedTime').innerText, 'Checking…');
+  assert.equal(hStale.document.getElementById('splitBadge').style.display, 'none');
+  assert.equal(hStale.document.getElementById('routeAlert').style.display, 'none');
+  assert.equal(hStale.document.getElementById('reviewNudge').style.display, 'none');
+
+  // Identical-fingerprint session update while still stale keeps Checking…
+  await hStale.mock.chrome.storage.session.set({ lastCheckedAt: now - 3000_000 });
+  await clock.flush();
+  assert.equal(hStale.document.getElementById('lastUpdatedTime').innerText, 'Checking…');
+
+  // Clearing sessionStale + updating lastCheckedAt via area === 'session' re-renders live IP/flag even though IP didn't change!
+  await hStale.mock.chrome.storage.session.set({ sessionStale: false, lastCheckedAt: clock.now() - 20_000 });
+  await clock.flush();
+  assert.equal(hStale.document.getElementById('v4Ip').innerText, '198.51.100.22');
+  assert.equal(hStale.document.getElementById('v4Country').innerText, 'Germany');
+  assert.equal(hStale.document.getElementById('v4TypeTag').style.display, 'none', 'Unknown connectionType hides pill');
+  assert.match(hStale.document.getElementById('lastUpdatedTime').innerText, /20s ago/);
+  assert.equal(hStale.document.getElementById('reviewNudge').style.display, 'flex');
+
+  // 2. auxclick on #reviewActionBtn: right-click (button 2) ignored, middle-click (button 1) completes and hides without tabs.create
+  const actionBtn = hStale.document.getElementById('reviewActionBtn');
+  actionBtn.dispatchEvent(new DOMEvent('auxclick', { button: 2, bubbles: true }));
+  await clock.flush();
+  assert.equal(hStale.document.getElementById('reviewNudge').style.display, 'flex');
+  assert.equal(hStale.mock.state.localData.reviewPrompt.completed, false);
+
+  actionBtn.dispatchEvent(new DOMEvent('auxclick', { button: 1, bubbles: true }));
+  await clock.flush();
+  assert.equal(hStale.document.getElementById('reviewNudge').style.display, 'none');
+  assert.equal(hStale.mock.state.localData.reviewPrompt.completed, true);
+  assert.equal(hStale.mock.state.createdTabs.length, 0, 'Middle-click does not call tabs.create or block native tab');
+
+  // 3. Old lastCheckedAt (> 180s) triggers stale state even when sessionStale is false; omitSessionStorage falls back cleanly
+  const hOld = createPopupHarness({
+    clock,
+    omitSessionStorage: true,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.55', countryCode: 'FR', country: 'France' },
+      lastCheckedAt: clock.now() - 240_000
+    }
+  });
+  await hOld.init();
+  assert.equal(hOld.document.getElementById('v4Ip').innerText, 'Checking network');
+  assert.equal(hOld.document.querySelector('.subbar-label').innerText, 'Checking network');
+
+  // 4. Rejecting chrome.storage.session.get falls back cleanly to local storage
+  const hSessErr = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.88', countryCode: 'NL', country: 'Netherlands' },
+      lastCheckedAt: clock.now()
+    }
+  });
+  hSessErr.mock.hooks.storageSessionGetReject = new Error('session unavailable');
+  await hSessErr.init();
+  assert.equal(hSessErr.document.getElementById('v4Ip').innerText, '198.51.100.88');
 
   clock.clearAll();
 });

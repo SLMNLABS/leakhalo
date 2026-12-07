@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.3 (2026-12-04)
+- Watcher resilience: Cloudflare-first priority with session-persisted tiered cooldowns, IP validation before accepting HTTP 200 traces (preventing captive-portal false outages), single-request dual-stack `ipv4.icanhazip.com` switching, guarded `lastTraceKey` resets, startup probe deduplication, and watchdog `probeGeneration` increments.
+- Non-blocking IPv4 & session sync: immediate IPv4 storage/toolbar update mid-probe while `activeProbePromise` completes IPv6 checks, IPv6-only outage guards, false Split-Route prevention on VPN switches, smart `v6MissCount` rest, exit-IP-scoped 429 cooldown clears, hedged IPv4/GeoIP discovery, and `chrome.storage.session` sync across popup and onboarding.
+- Startup stale guard & UI fixes: hides stale cached flags at browser startup (`sessionStale` / >180 s check age) without deleting route history, defaults Settings theme to System, preserves locked `setFastDetection` toggle during onboarding, and supports middle-clicking (`auxclick`) the review link.
+- Connection labels & privacy sync: removed speculative `Residential` tagging while keeping `AS13335` classified as `Datacenter` (`Cloudflare WARP` as `VPN / Relay`), updated `privacy.html` and `PRIVACY.md`, and verified 50/50 static checks, 48/48 runtime suites, 99.97% V8 line coverage, and 37/37 Windows Chromium E2E checks.
+
 ## 1.3.2 (2026-11-21)
 - Geolocation accuracy fix: eliminated stale api.seeip.org provider from geolocation hedged waterfall to fix inaccurate country/ISP mapping on BGP sub-allocated IP blocks (such as Turkish Netlen blocks mapped to US Cogent).
 - Cleaned extension CSP connect-src in manifest.json.

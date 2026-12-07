@@ -103,25 +103,33 @@ test('theme.js theme resolution, prefers-color-scheme listener, theme-switching 
   await clock.runRafFrames(2);
   assert.equal(h.document.documentElement.classList.contains('theme-switching'), false);
 
-  // Invalid theme value falls back to light
+  // Invalid theme value falls back to system (follows media.matches -> currently dark)
   h.window.leakHaloTheme.apply('invalid-theme-value');
-  assert.equal(h.document.documentElement.dataset.theme, 'light');
+  assert.equal(h.document.documentElement.dataset.theme, 'dark');
 
-  // Direct switch to dark
+  // Direct switch to light then dark
+  h.window.leakHaloTheme.apply('light');
+  assert.equal(h.document.documentElement.dataset.theme, 'light');
   h.window.leakHaloTheme.apply('dark');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
 
-  // Throwing localStorage handled gracefully
-  const brokenStorage = createDomEnvironment({ clock, prefersDark: false });
+  // Default system theme on dark OS with empty localStorage resolves directly to dark
+  const darkSystemEnv = createDomEnvironment({ clock, prefersDark: true });
+  vm.createContext(darkSystemEnv.window);
+  runExtensionScript('options/theme.js', darkSystemEnv.window);
+  assert.equal(darkSystemEnv.document.documentElement.dataset.theme, 'dark');
+
+  // Throwing localStorage falls back to system (light when prefersDark is false, dark when true)
+  const brokenStorage = createDomEnvironment({ clock, prefersDark: true });
   brokenStorage.window.localStorage = {
     getItem() { throw new Error('storage disabled'); },
     setItem() { throw new Error('storage disabled'); }
   };
   vm.createContext(brokenStorage.window);
   runExtensionScript('options/theme.js', brokenStorage.window);
-  assert.equal(brokenStorage.document.documentElement.dataset.theme, 'light');
-  brokenStorage.window.leakHaloTheme.apply('dark');
   assert.equal(brokenStorage.document.documentElement.dataset.theme, 'dark');
+  brokenStorage.window.leakHaloTheme.apply('light');
+  assert.equal(brokenStorage.document.documentElement.dataset.theme, 'light');
   clock.clearAll();
 });
 
@@ -353,10 +361,12 @@ test('options.js settings changes, save queue retry/revert, clear IP data, reset
   await clock.flush();
   assert.equal(h.document.getElementById('saveToast').textContent, 'Failed to import configuration');
 
-  // Reset defaults button
+  // Reset defaults button -> restores optionsTheme to 'system'
   h.document.getElementById('resetDefaultsBtn').click();
   await clock.flush();
   assert.equal(h.document.getElementById('saveToast').textContent, 'Restored defaults');
+  assert.equal(h.mock.state.localData.appSettings.optionsTheme, 'system');
+  assert.equal(h.document.querySelector('input[name="optionsTheme"][value="system"]').checked, true);
 
   // Reset defaults canceled by confirm
   h.window.confirm = () => false;

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createSuiteRunner } = require('../harness/test_runner');
+const { createChromeMock } = require('../harness/chrome_mock');
 const { OffscreenCanvas } = require('../harness/dom_env');
 
 const { test, run } = createSuiteRunner('BACKGROUND SERVICE WORKER FULL SUITE');
@@ -78,10 +79,20 @@ function createBackgroundHarness(overrides = {}) {
           return out;
         },
         async set(values) {
-          Object.assign(sessionData, values);
+          const changes = {};
+          for (const [k, v] of Object.entries(values || {})) {
+            changes[k] = { oldValue: sessionData[k], newValue: v };
+            sessionData[k] = v;
+          }
+          if (listeners.storage && Object.keys(changes).length) listeners.storage(changes, 'session');
         },
         async clear() {
-          for (const k of Object.keys(sessionData)) delete sessionData[k];
+          const changes = {};
+          for (const k of Object.keys(sessionData)) {
+            changes[k] = { oldValue: sessionData[k], newValue: undefined };
+            delete sessionData[k];
+          }
+          if (listeners.storage && Object.keys(changes).length) listeners.storage(changes, 'session');
         }
       },
       onChanged: { addListener(fn) { listeners.storage = fn; } }
@@ -261,7 +272,15 @@ test('Validation utilities, coordinate normalization, and connection type classi
 
   assert.equal(vm.runInContext('classifyConnectionType({ isp: "DigitalOcean Datacenter" })', c), 'Datacenter');
   assert.equal(vm.runInContext('classifyConnectionType({ isp: "Verizon Wireless Mobile" })', c), 'Mobile');
-  assert.equal(vm.runInContext('classifyConnectionType({ type: "residential" })', c), 'Residential');
+  assert.equal(vm.runInContext('classifyConnectionType({ type: "residential" })', c), 'Unknown');
+  assert.equal(vm.runInContext('classifyConnectionType({ type: "isp" })', c), 'Unknown');
+  assert.equal(vm.runInContext('classifyConnectionType({ type: "broadband" })', c), 'Unknown');
+  assert.equal(vm.runInContext('classifyConnectionType({ isp: "Cloudflare, Inc.", asn: "AS13335" })', c), 'Datacenter');
+  assert.equal(vm.runInContext('classifyConnectionType({ asn: 13335 })', c), 'Datacenter');
+  assert.equal(vm.runInContext('classifyConnectionType({ isp: "Cloudflare WARP", asn: "AS13335" })', c), 'VPN / Relay');
+  assert.equal(vm.runInContext('classifyConnectionType({ asn: "AS39351" })', c), 'VPN / Relay');
+  assert.equal(vm.runInContext('classifyConnectionType({ asn: "AS44244" })', c), 'Mobile');
+  assert.equal(vm.runInContext('classifyConnectionType({ asn: "AS24940" })', c), 'Datacenter');
   assert.equal(vm.runInContext('classifyConnectionType({ isp: "NordVPN Server" })', c), 'VPN / Relay');
   assert.equal(vm.runInContext('classifyConnectionType({ isp: "Standard ISP" })', c), 'Unknown');
 });
@@ -1237,18 +1256,26 @@ test('Russian and blocked-region multi-cloud failover, hedged geo, and sticky wa
   assert.equal(res.v4Info.isp, 'Rostelecom');
   assert.equal(res.v6Info.ip, '2001:db8::99');
 
-  // 2. Watcher stickiness under Cloudflare failure:
+  // 2. Watcher Cloudflare-first priority with tiered cooldown in storage.session:
   await vm.runInContext('watcherRunning = true; traceSucceededOnce = true', c);
   await vm.runInContext('runWatcherTick()', c);
-  assert.equal(vm.runInContext('watcherTraceIndex', c), 1, 'Watcher index sticks to v4.ident.me');
   assert.equal(vm.runInContext('isOriginCoolingDown("https://cloudflare.com")', c), true, 'Cloudflare origin is placed in cooldown');
+  assert.equal(h.sessionData.networkCooldowns['https://cloudflare.com']?.strikes, 1, 'First failure records strike 1 in storage.session');
 
-  // Subsequent tick: because of sticky failover and cooldown, Cloudflare is NOT hit
+  // Subsequent tick: while Cloudflare is cooling down, v4.ident.me is queried directly
   const reqLenBefore = requests.length;
   await vm.runInContext('runWatcherTick()', c);
   const newRequests = requests.slice(reqLenBefore);
-  assert.ok(!newRequests.some(u => u.includes('cloudflare.com')), 'No Cloudflare probe while in sticky failover');
+  assert.ok(!newRequests.some(u => u.includes('cloudflare.com')), 'No Cloudflare probe while cooling down');
   assert.ok(newRequests.some(u => u.includes('v4.ident.me')), 'v4.ident.me is queried directly');
+
+  // Once cooldown expires, Cloudflare is retried first; a repeated failure escalates to strike 2 (long cooldown)
+  vm.runInContext('networkCooldowns["https://cloudflare.com"].until = Date.now() - 1', c);
+  const reqBeforeExpiry = requests.length;
+  await vm.runInContext('runWatcherTick()', c);
+  const afterExpiryReqs = requests.slice(reqBeforeExpiry);
+  assert.ok(afterExpiryReqs.some(u => u.includes('cloudflare.com')), 'Cloudflare retried first once cooldown expires');
+  assert.equal(h.sessionData.networkCooldowns['https://cloudflare.com']?.strikes, 2, 'Repeated failure escalates cooldown tier');
 
   // 3. Cooldown reset on manual refresh
   await vm.runInContext('probePublicIPv4(true)', c);
@@ -1425,6 +1452,474 @@ test('Response stream cancellation, error body readers, legacy idle callback que
     })();
   `, Object.assign(cRetained, { assert }));
   hRetained.teardown();
+});
+
+test('v1.3.3 Watcher resilience: captive portal HTTP 200 fallthrough, dual-stack 1-request switch, lastTraceKey held-edge reset, and startup dedupe', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj
+  });
+
+  // 1. Captive portal HTTP 200 HTML must NOT break watcher loop; falls through to v4.ident.me
+  const seen1 = [];
+  const hCaptive = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false },
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US' }
+    },
+    fetch: async (url) => {
+      seen1.push(url);
+      if (url.startsWith('https://cloudflare.com/')) return body('<html><body>Captive Portal Login</body></html>', true, 200);
+      if (url.startsWith('https://v4.ident.me')) return body('198.51.100.10\n');
+      return body('', false, 500);
+    }
+  });
+  await new Promise(r => setTimeout(r, 20));
+  await vm.runInContext('(async () => { watcherRunning = true; traceSucceededOnce = true; await runWatcherTick(); })()', hCaptive.context);
+  assert.ok(seen1.some(u => u.startsWith('https://cloudflare.com/')), 'Cloudflare attempted first');
+  assert.ok(seen1.some(u => u.startsWith('https://v4.ident.me')), 'Captive portal 200 HTML fell through to fallback');
+  assert.equal(hCaptive.sessionData.networkCooldowns['https://cloudflare.com']?.strikes, 1, 'Captive portal origin placed in cooldown');
+  hCaptive.teardown();
+
+  // 2. Dual-stack IPv6 trace sets cfTraceV6Until in session and switches next tick to 1 request on ipv4.icanhazip.com
+  const seen2 = [];
+  let v4Exit = '198.51.100.11';
+  const hDual = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false },
+      latestV4Info: { ip: '198.51.100.11', countryCode: 'US', vantage: 'edge' },
+      latestV6Info: { ip: '2001:db8::5', countryCode: 'US' }
+    },
+    fetch: async (url) => {
+      seen2.push(url);
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=2001:db8::5\nloc=US\n');
+      if (url.startsWith('https://ipv4.icanhazip.com')) return body(`${v4Exit}\n`);
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: v4Exit });
+      if (url.startsWith('https://ipv6.icanhazip.com')) return body('2001:db8::5\n');
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'TestISP', asn: 64500 } });
+      return body('', false, 404);
+    }
+  });
+  await new Promise(r => setTimeout(r, 20));
+  await vm.runInContext('(async () => { watcherRunning = true; traceSucceededOnce = true; await runWatcherTick(); })()', hDual.context);
+  assert.ok(hDual.sessionData.cfTraceV6Until > Date.now(), 'cfTraceV6Until persisted in storage.session');
+  // Next tick: strictly 1 request to ipv4.icanhazip.com, ZERO to cloudflare.com
+  const mark2 = seen2.length;
+  v4Exit = '198.51.100.99';
+  await vm.runInContext('runWatcherTick()', hDual.context);
+  const firstTickReq = seen2[mark2];
+  assert.ok(firstTickReq.startsWith('https://ipv4.icanhazip.com'), `Watcher switched to ipv4.icanhazip.com, got ${firstTickReq}`);
+  // Ensure no cloudflare.com/cdn-cgi/trace request was issued during the dual-stack tick or probe
+  assert.ok(!seen2.slice(mark2).some(u => u.startsWith('https://cloudflare.com/')), 'Dual-stack watcher never fires parallel cloudflare.com + icanhazip');
+  const activeP = vm.runInContext('activeProbePromise', hDual.context);
+  if (activeP) await activeP;
+  assert.equal(hDual.localData.latestV4Info.ip, '198.51.100.99', 'IPv4 VPN drop detected immediately via single-request icanhazip');
+  hDual.teardown();
+
+  // 3. lastTraceKey clears on held edge IP (vantage === 'edge', ip !== expectedIp), NOT when ip === expectedIp with loc mismatch
+  let probeCfDown = true;
+  let probeLoc = 'FR';
+  const hKey = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false },
+      latestV4Info: { ip: '198.51.100.1', countryCode: 'US', vantage: 'edge' },
+      routeState: { announcedIp: '198.51.100.1', edgeMisses: 0, indepMisses: 0 }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/') && !url.includes('_t=')) return body(`ip=198.51.100.2\nloc=${probeLoc}\n`);
+      if (url.startsWith('https://cloudflare.com/') && url.includes('_t=')) {
+        return probeCfDown ? body('', false, 500) : body(`ip=198.51.100.2\nloc=${probeLoc}\n`);
+      }
+      if (url.startsWith('https://ipv4.icanhazip.com')) return probeCfDown ? body('', false, 500) : body('198.51.100.2\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.2' });
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'TestISP', asn: 64500 } });
+      return body('', false, 500);
+    }
+  });
+  await new Promise(r => setTimeout(r, 20));
+  await vm.runInContext(`
+    (async () => {
+      watcherRunning = true;
+      traceSucceededOnce = true;
+      await runWatcherTick();
+      if (activeProbePromise) await activeProbePromise;
+    })();
+  `, hKey.context);
+  // First probe held 198.51.100.1 with vantage === 'edge' (since only independent answered once) -> lastTraceKey MUST clear!
+  assert.equal(hKey.localData.latestV4Info.ip, '198.51.100.1');
+  assert.equal(vm.runInContext('lastTraceKey', hKey.context), '', 'lastTraceKey cleared when held edge IP != expectedIp');
+  // Now edge recovers with 198.51.100.2 (loc=FR), while GeoIP reports DE -> ip === expectedIp so lastTraceKey MUST stay set!
+  probeCfDown = false;
+  await vm.runInContext(`
+    (async () => {
+      clearNetworkCooldowns();
+      await runWatcherTick();
+      if (activeProbePromise) await activeProbePromise;
+    })();
+  `, hKey.context);
+  assert.equal(hKey.localData.latestV4Info.ip, '198.51.100.2');
+  assert.equal(hKey.localData.latestV4Info.countryCode, 'DE');
+  assert.equal(vm.runInContext('lastTraceKey', hKey.context), '198.51.100.2|FR', 'lastTraceKey preserved when IP matches despite loc vs GeoIP country mismatch');
+  hKey.teardown();
+
+  // 4. runWatcherTick skips when activeProbePromise is running (no duplicate startup fetch)
+  let watcherFetchCount = 0;
+  const hDedupe = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async () => { watcherFetchCount++; return body('ip=198.51.100.1\nloc=US\n'); }
+  });
+  vm.runInContext('activeProbePromise = new Promise(() => {})', hDedupe.context);
+  await vm.runInContext('runWatcherTick()', hDedupe.context);
+  assert.equal(watcherFetchCount, 0, 'runWatcherTick does not send requests while a probe is already active');
+  hDedupe.teardown();
+
+  // 5. Session state hydration on SW wake (networkCooldowns, cfTraceV6Until, v6RestState)
+  const futureTs = Date.now() + 600_000;
+  const hWake = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    initialSession: {
+      networkCooldowns: { 'https://cloudflare.com': { until: futureTs, strikes: 1 } },
+      cfTraceV6Until: futureTs,
+      v6RestState: { missCount: 3, nextProbeAt: futureTs }
+    }
+  });
+  await vm.runInContext('sessionStateReady', hWake.context);
+  assert.equal(vm.runInContext('isOriginCoolingDown("https://cloudflare.com")', hWake.context), true);
+  assert.equal(vm.runInContext('cfTraceV6Until', hWake.context), futureTs);
+  assert.equal(vm.runInContext('v6RestState.missCount', hWake.context), 3);
+  hWake.teardown();
+});
+
+test('v1.3.3 Non-blocking IPv4 display, false Split-Route prevention, IPv6-only guard, IPv6 grace parity, and smart IPv6 rest', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj
+  });
+
+  // 1. Non-blocking IPv4 + false Split-Route guard while IPv6 hangs
+  let releaseV6;
+  const v6Gate = new Promise(r => { releaseV6 = r; });
+  let v6RequestCount = 0;
+  let v4Exit = '203.0.113.44';
+  const hSplit = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false, enableNotifications: false },
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States', vantage: 'edge', updatedAt: Date.now() },
+      latestV6Info: { ip: '2001:db8::1', countryCode: 'US', country: 'United States', updatedAt: Date.now() },
+      routeState: { announcedIp: '198.51.100.10' }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/')) return body(`ip=${v4Exit}\nloc=DE\n`);
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: v4Exit });
+      if (url.includes('ipv6.') || url.includes('api6.') || url.includes('v6.')) {
+        v6RequestCount++;
+        await v6Gate;
+        return body('', false, 500);
+      }
+      if (url.startsWith('https://ipwho.is/')) {
+        return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'TestISP', asn: 64500 } });
+      }
+      return body('', false, 404);
+    }
+  });
+  const probeP = vm.runInContext('fetchAllBackgroundLocations(true)', hSplit.context);
+  // Wait briefly for fast IPv4 + GeoIP to commit while IPv6 is STILL blocked on v6Gate
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(hSplit.localData.latestV4Info?.ip, '203.0.113.44', 'IPv4 committed immediately without waiting for IPv6');
+  assert.equal(hSplit.localData.latestV4Info?.city, 'Berlin', 'IPv4 GeoIP committed immediately while IPv6 still pending');
+  assert.equal(hSplit.localData.latestV6Info, null, 'Stale US IPv6 cleared immediately on v4Changed to prevent fake DE|US split flash');
+  assert.doesNotMatch(hSplit.toolbar.title || '', /Split Route/, 'Toolbar never flashed false Split Route');
+  assert.ok(vm.runInContext('activeProbePromise !== null', hSplit.context), 'activeProbePromise remains alive until IPv6 finishes');
+  releaseV6();
+  const finalSnap = await probeP;
+  assert.equal(finalSnap.v4Info.ip, '203.0.113.44');
+  assert.equal(finalSnap.v6Info, null);
+  assert.equal(hSplit.sessionData.v6RestState?.missCount, 1);
+
+  // Two more IPv6 misses -> enters smart IPv6 rest (missCount === 3, nextProbeAt > now)
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hSplit.context);
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hSplit.context);
+  assert.equal(hSplit.sessionData.v6RestState?.missCount, 3);
+  assert.ok(hSplit.sessionData.v6RestState?.nextProbeAt > Date.now(), 'IPv6 smart rest timer set in storage.session');
+
+  // Next automatic probe MUST skip all IPv6 requests!
+  const v6CountBeforeRest = v6RequestCount;
+  await vm.runInContext('fetchAllBackgroundLocations(false, 0)', hSplit.context);
+  assert.equal(v6RequestCount, v6CountBeforeRest, 'Smart IPv6 rest skipped all IPv6 requests');
+
+  // Manual refresh resets smart IPv6 rest and re-probes IPv6 immediately
+  await vm.runInContext('fetchAllBackgroundLocations(true, 30000, true)', hSplit.context);
+  assert.ok(v6RequestCount > v6CountBeforeRest, 'Manual refresh reset IPv6 rest and re-probed IPv6');
+  hSplit.teardown();
+
+  // 2. IPv6-only guard: even when IPv6 was resting, no IPv4 answer waits for IPv6 before declaring offline/ERR
+  const hV6Only = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    initialSession: { v6RestState: { missCount: 3, nextProbeAt: Date.now() + 600_000 } },
+    fetch: async (url) => {
+      if (url.includes('ipv6.icanhazip.com')) return body('2001:db8::77\n');
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'NL', country: 'Netherlands', city: 'Amsterdam', connection: { isp: 'V6ISP', asn: 64501 } });
+      return body('', false, 500);
+    }
+  });
+  const snapV6Only = await vm.runInContext('fetchAllBackgroundLocations(true)', hV6Only.context);
+  assert.equal(snapV6Only.isOffline, false, 'IPv6-only must never falsely report offline');
+  assert.equal(snapV6Only.probeError, false, 'IPv6-only must never falsely report probeError');
+  assert.equal(snapV6Only.v6Info?.ip, '2001:db8::77');
+  assert.equal(hV6Only.sessionData.v6RestState?.missCount, 0);
+  hV6Only.teardown();
+
+  // 3. IPv6 grace parity: single transient IPv6 miss when IPv4 is unchanged preserves latestV6Info; 2nd miss drops it
+  let v6Fails = false;
+  const hV6Grace = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=198.51.100.50\nloc=US\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.50' });
+      if (url.includes('ipv6.') || url.includes('api6.') || url.includes('v6.')) {
+        return v6Fails ? body('', false, 500) : body('2001:db8::50\n');
+      }
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'US', country: 'United States', city: 'NYC', connection: { isp: 'TestISP', asn: 64500 } });
+      return body('', false, 404);
+    }
+  });
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hV6Grace.context);
+  assert.equal(hV6Grace.localData.latestV6Info?.ip, '2001:db8::50');
+  v6Fails = true;
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hV6Grace.context);
+  assert.equal(hV6Grace.localData.latestV6Info?.ip, '2001:db8::50', 'Single transient IPv6 miss keeps valid latestV6Info');
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hV6Grace.context);
+  assert.equal(hV6Grace.localData.latestV6Info, null, 'Second consecutive IPv6 miss drops latestV6Info');
+  hV6Grace.teardown();
+});
+
+test('v1.3.3 Hedged IPv4 + Amazon fallback, 429 cooldown clear on v4Changed, session lastCheckedAt no disk churn, startup stale guard, notification GET, and chrome_mock session events', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj
+  });
+
+  // 1. Hedged IPv4 falls back to checkip.amazonaws.com when other independent sources hang/fail
+  const hHedge = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async (url, opts) => {
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=198.51.100.70\nloc=US\n');
+      if (url.startsWith('https://api.ipify.org')) return new Promise((_, rej) => opts?.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
+      if (url.startsWith('https://v4.ident.me') || url.startsWith('https://ipv4.seeip.org')) return body('', false, 500);
+      if (url.startsWith('https://checkip.amazonaws.com')) return body('198.51.100.70\n');
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'US', country: 'United States', city: 'LA', connection: { isp: 'TestISP', asn: 64500 } });
+      return body('', false, 500);
+    }
+  });
+  vm.runInContext('IPV4_HEDGE_MS = 25', hHedge.context);
+  const t0 = Date.now();
+  const obs = await vm.runInContext('probePublicIPv4(false)', hHedge.context);
+  assert.equal(obs.independent?.source, 'Amazon');
+  assert.equal(obs.independent?.ip, '198.51.100.70');
+  assert.ok(Date.now() - t0 < 1000, 'Hedged IPv4 finished without waiting full 2000ms timeout');
+  hHedge.teardown();
+
+  // 2. 429 providerCooldowns cleared when exit IP changes (v4Changed), and steady-state checks avoid local disk writes
+  let currentIp = '198.51.100.80';
+  let ipwhoCalls = 0;
+  const h429Clear = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false, enableNotifications: false },
+      latestV4Info: { ip: '198.51.100.80', countryCode: 'US', country: 'United States', city: 'NYC', isp: 'TestISP', asn: 'AS64500', vantage: 'edge', updatedAt: Date.now() },
+      lastCheckedAt: Date.now(),
+      providerCooldowns: { 'https://ipwho.is': Date.now() + 300_000 }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/')) return body(`ip=${currentIp}\nloc=DE\n`);
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: currentIp });
+      if (url.startsWith('https://ipwho.is/')) {
+        ipwhoCalls++;
+        return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Munich', connection: { isp: 'NewVPN', asn: 64502 } });
+      }
+      return body('', false, 500);
+    }
+  });
+  // Let initial boot + baseline probe settle, then verify steady-state unchanged check performs zero local disk writes
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h429Clear.context);
+  await new Promise(r => setTimeout(r, 10));
+  let localWrites = 0;
+  const origLocalSet = h429Clear.chrome.storage.local.set;
+  h429Clear.chrome.storage.local.set = async (vals) => { localWrites++; return origLocalSet(vals); };
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h429Clear.context);
+  assert.ok(typeof h429Clear.sessionData.lastCheckedAt === 'number', 'lastCheckedAt written to storage.session');
+  assert.equal(localWrites, 0, 'Steady-state unchanged check performs zero local storage disk writes');
+  h429Clear.chrome.storage.local.set = origLocalSet;
+
+  // Switch exit IP (v4Changed) -> clears 429 cooldown so ipwho.is is immediately restored!
+  currentIp = '198.51.100.81';
+  const switched = await vm.runInContext('fetchAllBackgroundLocations(true)', h429Clear.context);
+  assert.equal(switched.v4Info?.city, 'Munich');
+  assert.ok(ipwhoCalls >= 1, 'ipwho.is immediately restored after exit IP change');
+  assert.equal(Object.keys(h429Clear.localData.providerCooldowns || {}).length, 0);
+  h429Clear.teardown();
+
+  // 3. Startup stale flag guard: preserves latestV4Info, shows neutral icon until verified, and handles paused auto-refresh
+  let startupEdgeDown = true;
+  const hStale = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false, enableAutoRefresh: false },
+      latestV4Info: { ip: '198.51.100.1', countryCode: 'DE', country: 'Germany', vantage: 'edge', updatedAt: Date.now() - 3600_000 },
+      routeState: { announcedIp: '198.51.100.1' },
+      lastCheckedAt: Date.now() - 3600_000
+    },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/') || url.startsWith('https://ipv4.icanhazip.com')) {
+        return startupEdgeDown ? body('', false, 500) : body('ip=198.51.100.1\nloc=DE\n');
+      }
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.99' });
+      return body('', false, 500);
+    }
+  });
+  await hStale.listeners.startup();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(hStale.sessionData.sessionStale, true, 'onStartup sets sessionStale in storage.session');
+  assert.equal(hStale.localData.latestV4Info.ip, '198.51.100.1', 'onStartup preserves latestV4Info in local storage');
+  assert.equal(hStale.toolbar.icon?.path?.['16'], '/assets/icons/icon16.png', 'Toolbar shows neutral default icon while stale');
+  assert.equal(hStale.toolbar.title, 'LeakHalo: Auto-check paused (click to check)', 'Paused startup shows paused neutral tooltip');
+
+  // Transient v4Held while stale must NOT clear sessionStale or flash yesterday's flag
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hStale.context);
+  assert.equal(hStale.sessionData.sessionStale, true, 'Transient v4Held keeps sessionStale true');
+  assert.equal(hStale.toolbar.icon?.path?.['16'], '/assets/icons/icon16.png', 'Toolbar does not flash stale flag during transient v4Held');
+
+  // Once verified, sessionStale clears and country flag displays
+  startupEdgeDown = false;
+  await vm.runInContext('fetchAllBackgroundLocations(true)', hStale.context);
+  assert.equal(hStale.sessionData.sessionStale, false, 'sessionStale cleared once verified');
+  assert.match(hStale.toolbar.icon?.path?.['16'] || '', /flag-de\.png/, 'Fresh verified flag displayed');
+
+  // Old local lastCheckedAt (> 180s) alone marks display stale; missing lastCheckedAt stays non-stale
+  assert.equal(vm.runInContext('isDisplayStale(false, Date.now() - 200_000)', hStale.context), true);
+  assert.equal(vm.runInContext('isDisplayStale(false, undefined)', hStale.context), false);
+  hStale.teardown();
+
+  // 4. Watchdog increments probeGeneration++ so abandoned hung probe cannot overwrite storage, while queued force still runs
+  let releaseAbandoned;
+  const hWatch = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async (url) => {
+      if (releaseAbandoned === undefined && url.startsWith('https://cloudflare.com/')) {
+        return new Promise((res) => { releaseAbandoned = () => res(body('ip=198.51.100.1\nloc=US\n')); });
+      }
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=198.51.100.2\nloc=FR\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.2' });
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'FR', country: 'France', city: 'Paris', connection: { isp: 'Test', asn: 64500 } });
+      return body('', false, 500);
+    }
+  });
+  vm.runInContext('PROBE_WATCHDOG_MS = 30', hWatch.context);
+  const genBefore = vm.runInContext('probeGeneration', hWatch.context);
+  const pHung = vm.runInContext('fetchAllBackgroundLocations(true)', hWatch.context);
+  const pQueued = vm.runInContext('fetchAllBackgroundLocations(true, 30000, true)', hWatch.context);
+  await pHung;
+  assert.ok(vm.runInContext('probeGeneration', hWatch.context) > genBefore + 1, 'Watchdog incremented probeGeneration');
+  const qRes = await pQueued;
+  assert.equal(qRes?.v4Info?.ip, '198.51.100.2', 'Queued force probe still ran after watchdog release');
+  releaseAbandoned?.();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(hWatch.localData.latestV4Info?.ip, '198.51.100.2', 'Abandoned hung probe did not overwrite storage');
+  hWatch.teardown();
+
+  // 5. Notification flag icon uses GET (not HEAD) and sets flag URL
+  const notifMethods = [];
+  const hNotif = createBackgroundHarness({
+    initialLocal: { appSettings: { enableNotifications: true } },
+    fetch: async (url, opts) => {
+      notifMethods.push({ url, method: opts?.method || 'GET' });
+      return body('png-bytes', true, 200);
+    }
+  });
+  await vm.runInContext('deliverIPChangeNotification("IPv4", "198.51.100.1", { ip: "198.51.100.2", countryCode: "FR", country: "France" })', hNotif.context);
+  assert.ok(notifMethods.some(m => m.url.includes('flag-fr.png') && m.method === 'GET'), 'Notification flag checked with GET');
+  assert.ok(!notifMethods.some(m => m.method === 'HEAD'), 'No HEAD method used on chrome-extension:// URL');
+  assert.match(hNotif.notifications.at(-1)?.iconUrl || '', /flag-fr\.png/, 'Notification uses country flag icon');
+  hNotif.teardown();
+
+  // 6. chrome_mock.js session.set, session.remove, and session.clear emit onChanged(..., 'session')
+  const mock = createChromeMock();
+  const sessionEvents = [];
+  mock.chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session') sessionEvents.push(changes);
+  });
+  await mock.chrome.storage.session.set({ sessionStale: true, lastCheckedAt: 12345 });
+  await Promise.resolve();
+  assert.equal(sessionEvents.length, 1);
+  assert.equal(sessionEvents[0].sessionStale.newValue, true);
+  assert.equal(sessionEvents[0].lastCheckedAt.newValue, 12345);
+  await mock.chrome.storage.session.remove('lastCheckedAt');
+  await Promise.resolve();
+  assert.equal(sessionEvents.length, 2);
+  assert.equal(sessionEvents[1].lastCheckedAt.newValue, undefined);
+  await mock.chrome.storage.session.clear();
+  await Promise.resolve();
+  assert.equal(sessionEvents.length, 3);
+  assert.equal(sessionEvents[2].sessionStale.newValue, undefined);
+
+  // 7. Cooldown recovery resets strikes, dual-stack probePublicIPv4 sets cfTraceV6Until without network cooldown,
+  //    v4Changed wakes IPv6 from smart rest, superseded v6Stage exits cleanly, and absent-IPv6 cleans pendingV6Notice
+  let cfRecover = false;
+  const hEdgeCases = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false, notifyIPv6: false },
+      latestV4Info: { ip: '198.51.100.1', countryCode: 'US', vantage: 'edge', updatedAt: Date.now() },
+      pendingV6Notice: { from: '2001:db8::1', to: '2001:db8::2' }
+    },
+    initialSession: {
+      networkCooldowns: { 'https://cloudflare.com': { until: Date.now() - 10, strikes: 1 } },
+      v6RestState: { missCount: 3, nextProbeAt: Date.now() + 600_000 }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/')) {
+        return cfRecover ? body('ip=198.51.100.2\nloc=DE\n') : body('ip=2001:db8::cf\nloc=US\n');
+      }
+      if (url.startsWith('https://ipv4.icanhazip.com')) return body('198.51.100.2\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.2' });
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'Test', asn: 64500 } });
+      return body('', false, 500);
+    }
+  });
+  await new Promise(r => setTimeout(r, 20));
+  // Dual-stack cloudflare IPv6 inside probePublicIPv4 -> falls back to icanhazip, does NOT put cloudflare in networkCooldowns,
+  // AND v4Changed (198.51.100.1 -> 198.51.100.2) wakes IPv6 out of smart rest and cleans pendingV6Notice
+  const wokeRes = await vm.runInContext('fetchAllBackgroundLocations(true)', hEdgeCases.context);
+  assert.equal(wokeRes.v4Info?.ip, '198.51.100.2');
+  assert.equal(hEdgeCases.localData.pendingV6Notice, null, 'pendingV6Notice cleaned when IPv6 absent and notifyIPv6 is false');
+  assert.equal(hEdgeCases.sessionData.v6RestState?.missCount, 1, 'v4Changed woke IPv6 out of smart rest');
+  // Cooldown recovery on Cloudflare clears entry in networkCooldowns
+  cfRecover = true;
+  vm.runInContext('networkCooldowns["https://cloudflare.com"] = { until: Date.now() - 1, strikes: 1 }', hEdgeCases.context);
+  await vm.runInContext('(async () => { watcherRunning = true; await runWatcherTick(); })()', hEdgeCases.context);
+  assert.equal('https://cloudflare.com' in (hEdgeCases.sessionData.networkCooldowns || {}), false, 'Successful Cloudflare tick resets its network cooldown');
+  // Superseded v6Stage returns safely when probeGeneration advances mid-probe
+  let releaseLateV6;
+  const hLateV6 = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async (url) => {
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=198.51.100.5\nloc=US\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '198.51.100.5' });
+      if (url.includes('ipv6.') || url.includes('api6.') || url.includes('v6.')) {
+        return new Promise(r => { releaseLateV6 = () => r(body('2001:db8::5\n')); });
+      }
+      if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'US', country: 'United States', city: 'NYC', connection: { isp: 'Test', asn: 64500 } });
+      return body('', false, 500);
+    }
+  });
+  const pSup = vm.runInContext('fetchAllBackgroundLocations(true)', hLateV6.context);
+  await new Promise(r => setTimeout(r, 30));
+  vm.runInContext('probeGeneration++', hLateV6.context);
+  releaseLateV6?.();
+  await pSup;
+  assert.equal(hLateV6.localData.latestV6Info, null, 'Superseded v6Stage does not commit stale IPv6');
+  hEdgeCases.teardown();
+  hLateV6.teardown();
 });
 
 if (require.main === module) {

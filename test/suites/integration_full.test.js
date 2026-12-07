@@ -113,6 +113,31 @@ test('End-to-end synchronization across Background, Popup, Options, and Welcome 
   await clock.tick(1600);
   assert.equal(popup.document.getElementById('v4Ip').innerText, '198.51.100.10');
 
+  // 6. Startup stale guard with enableAutoRefresh: false -> toolbar & popup hide yesterday's flag/IP,
+  //    then opening a fresh popup triggers CHECK_NETWORK which probes and clears sessionStale live
+  await mock.chrome.storage.local.set({
+    appSettings: { ...(mock.state.localData.appSettings || {}), enableAutoRefresh: false }
+  });
+  await clock.flush();
+  mock.chrome.runtime.onStartup.emit();
+  await clock.flush();
+  assert.equal(mock.state.sessionData.sessionStale, true);
+  assert.equal(mock.state.toolbar.title, 'LeakHalo: Auto-check paused (click to check)');
+  assert.equal(popup.document.getElementById('v4Ip').innerText, 'Checking network');
+  assert.equal(welcome.document.getElementById('connectionCard').dataset.state, 'loading');
+
+  const popupAfterStart = createDomEnvironment({ htmlRelPath: 'popup/popup.html', chrome: mock.chrome, clock });
+  vm.createContext(popupAfterStart.window);
+  runExtensionScript('popup/popup.js', popupAfterStart.window);
+  popupAfterStart.document.dispatchEvent(new DOMEvent('DOMContentLoaded', { bubbles: false }));
+  await clock.flush();
+  await clock.tick(100);
+  await clock.flush();
+  assert.equal(mock.state.sessionData.sessionStale, false);
+  assert.equal(popupAfterStart.document.getElementById('v4Ip').innerText, '198.51.100.10');
+  assert.equal(welcome.document.getElementById('connectionCard').dataset.state, 'live');
+  popupAfterStart.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
+
   popup.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
   welcome.window.dispatchEvent(new DOMEvent('pagehide', { bubbles: false }));
   clock.clearAll();

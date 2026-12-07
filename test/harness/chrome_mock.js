@@ -278,15 +278,45 @@ function createChromeMock(options = {}) {
         },
         set(values) {
           if (hooks.storageSessionSetReject) return Promise.reject(hooks.storageSessionSetReject);
+          const changes = {};
           for (const [k, v] of Object.entries(values || {})) {
+            const oldValue = cloneVal(sessionData[k]);
             if (v === undefined) delete sessionData[k];
             else sessionData[k] = cloneVal(v);
+            const newValue = cloneVal(sessionData[k]);
+            if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
+              changes[k] = { oldValue, newValue };
+            }
+          }
+          if (Object.keys(changes).length) {
+            queueMicrotask(() => onStorageChanged.emit(changes, 'session'));
+          }
+          return Promise.resolve();
+        },
+        remove(keys) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const changes = {};
+          for (const k of list) {
+            if (k in sessionData) {
+              changes[k] = { oldValue: cloneVal(sessionData[k]), newValue: undefined };
+              delete sessionData[k];
+            }
+          }
+          if (Object.keys(changes).length) {
+            queueMicrotask(() => onStorageChanged.emit(changes, 'session'));
           }
           return Promise.resolve();
         },
         clear() {
           if (hooks.storageSessionClearReject) return Promise.reject(hooks.storageSessionClearReject);
-          for (const k of Object.keys(sessionData)) delete sessionData[k];
+          const changes = {};
+          for (const k of Object.keys(sessionData)) {
+            changes[k] = { oldValue: cloneVal(sessionData[k]), newValue: undefined };
+            delete sessionData[k];
+          }
+          if (Object.keys(changes).length) {
+            queueMicrotask(() => onStorageChanged.emit(changes, 'session'));
+          }
           return Promise.resolve();
         }
       },

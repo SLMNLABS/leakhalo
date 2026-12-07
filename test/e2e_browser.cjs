@@ -39,7 +39,7 @@ const net = {
   hang: new Set(),   // hosts that never answer
   log: []
 };
-const HOSTS = ['cloudflare.com', 'www.cloudflare.com', 'ipv4.icanhazip.com', 'ipv6.icanhazip.com', 'api.ipify.org', 'api6.ipify.org', 'checkip.amazonaws.com', 'ipwho.is', 'get.geojs.io', 'ipinfo.io'];
+const HOSTS = ['cloudflare.com', 'ipv4.icanhazip.com', 'ipv6.icanhazip.com', 'api.ipify.org', 'api6.ipify.org', 'v4.ident.me', 'v6.ident.me', 'ipv4.seeip.org', 'ipv6.seeip.org', 'checkip.amazonaws.com', 'ipwho.is', 'get.geojs.io', 'ipinfo.io'];
 
 function startServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leakhalo-e2e-'));
@@ -54,15 +54,18 @@ function startServer() {
     // Like real error pages, the 503 carries no CORS header, so the extension cannot read it.
     if (net.down.has(host)) { rs.writeHead(503, { 'content-type': 'text/html' }); return rs.end('down'); }
     switch (host) {
-      case 'cloudflare.com':
-      case 'www.cloudflare.com': return send(200, `fl=1\nh=cloudflare.com\nip=${net.edge}\nts=0\nloc=${net.loc}\n`);
+      case 'cloudflare.com': return send(200, `fl=1\nh=cloudflare.com\nip=${net.edge}\nts=0\nloc=${net.loc}\n`);
       case 'ipv4.icanhazip.com': return send(200, net.edge + '\n');
       case 'api.ipify.org': return send(200, JSON.stringify({ ip: net.indep }), 'application/json');
+      case 'v4.ident.me':
+      case 'ipv4.seeip.org':
       case 'checkip.amazonaws.com': return send(200, net.indep + '\n');
       // Without IPv6 the connection fails, as on a real IPv4-only network. (Answering 503 would
       // instead trigger Chrome's throttling of extension requests that keep getting server errors.)
       case 'api6.ipify.org': return net.v6 ? send(200, JSON.stringify({ ip: net.v6 }), 'application/json') : rq.socket.destroy();
-      case 'ipv6.icanhazip.com': return net.v6 ? send(200, net.v6 + '\n') : rq.socket.destroy();
+      case 'ipv6.icanhazip.com':
+      case 'v6.ident.me':
+      case 'ipv6.seeip.org': return net.v6 ? send(200, net.v6 + '\n') : rq.socket.destroy();
       case 'ipwho.is': {
         const ip = decodeURIComponent(url.pathname.slice(1)), g = GEO[ip];
         return send(200, JSON.stringify(g ? { success: true, ip, ...g, timezone: { id: TZ[g?.country_code] || 'UTC' }, latitude: 1, longitude: 1 } : { success: false }), 'application/json');
@@ -550,10 +553,11 @@ async function launch({ mocked, port }) {
     await sleep(3_000);
     assert((await notes()).length === before, 'notified although notifications are off');
     await opt.check('#setNotifications', { force: true });
-    // "Clear data": the stored addresses go, a fresh check refills them, the settings stay.
+    // "Clear cache": the stored addresses go, a fresh check refills them, the settings stay.
     const keep = (await storage(['appSettings'])).appSettings;
-    await opt.click('#clearIpData');
-    await opt.waitForFunction(() => document.getElementById('saveToast').textContent === 'Stored IP data cleared', null, { timeout: 8_000 });
+    opt.once('dialog', d => d.accept());
+    await opt.click('#clearDataBtn');
+    await opt.waitForFunction(() => document.getElementById('saveToast').textContent === 'Route cache cleared', null, { timeout: 8_000 });
     await waitFor(async () => (await storage(['latestV4Info'])).latestV4Info?.ip === NL, 15_000, 'fresh check after clearing');
     assert(JSON.stringify((await storage(['appSettings'])).appSettings) === JSON.stringify(keep), 'settings changed by clearing');
     await opt.close();
@@ -581,7 +585,7 @@ async function launch({ mocked, port }) {
     console.log(`      toolbar updated ${((Date.now() - t0) / 1000).toFixed(1)} s after the change (alarm disabled)`);
   });
   await check('Every IP provider failing for a few seconds (a VPN switching) keeps the flag instead of ERR', async () => {
-    const providers = ['cloudflare.com', 'www.cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'checkip.amazonaws.com'];
+    const providers = ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'v4.ident.me', 'ipv4.seeip.org', 'checkip.amazonaws.com'];
     providers.forEach(h => net.down.add(h));
     await bg(() => fetchAllBackgroundLocations(true));
     const until = Date.now() + 5_000;
@@ -617,11 +621,9 @@ async function launch({ mocked, port }) {
       // Filtered the way censors do it: the connection never answers (an HTTP error page without
       // CORS headers would be logged by Chrome, but filtering does not produce one).
       net.hang.add('cloudflare.com');
-      net.hang.add('www.cloudflare.com');
       await sleep(8_000);
       assert((await extErrors()).length === 0, `errors with Cloudflare blocked: ${JSON.stringify(await extErrors())}`);
       net.hang.delete('cloudflare.com');
-      net.hang.delete('www.cloudflare.com');
 
       await context.setOffline(true);
       await sleep(4_000);
@@ -725,7 +727,7 @@ async function launch({ mocked, port }) {
       assert(noMap.city === 'Tehran' && noMap.mapHref === null, JSON.stringify(noMap));
       await settings({ showMap: true });
       // Providers answer with errors: the shown result is marked as last known.
-      for (const h of ['cloudflare.com', 'www.cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'checkip.amazonaws.com', 'api6.ipify.org', 'ipv6.icanhazip.com']) net.down.add(h);
+      for (const h of ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'v4.ident.me', 'ipv4.seeip.org', 'checkip.amazonaws.com', 'api6.ipify.org', 'ipv6.icanhazip.com', 'v6.ident.me', 'ipv6.seeip.org']) net.down.add(h);
       await probe();
       const stale = await waitFor(async () => { const x = await ui(); return x.tag === 'Last known' && x; }, 25_000, 'last known tag');
       assert(stale.country === 'Iran', JSON.stringify(stale));
@@ -767,8 +769,8 @@ async function launch({ mocked, port }) {
     const t0 = Date.now(); await sleep(15_000);
     const recent = net.log.filter(r => r.t >= t0);
     const perMin = h => Math.round(recent.filter(r => r.host === h).length * 60_000 / (Date.now() - t0));
-    const rates = Object.fromEntries(['cloudflare.com', 'www.cloudflare.com', 'api.ipify.org', 'api6.ipify.org', 'ipwho.is'].map(h => [h, perMin(h)]));
-    const traceRate = (rates['cloudflare.com'] || 0) + (rates['www.cloudflare.com'] || 0);
+    const rates = Object.fromEntries(['cloudflare.com', 'api.ipify.org', 'api6.ipify.org', 'ipwho.is'].map(h => [h, perMin(h)]));
+    const traceRate = rates['cloudflare.com'] || 0;
     console.log(`      requests/min: ${JSON.stringify({ ...rates, traceRate })}`);
     assert(traceRate <= 30 && rates['api.ipify.org'] <= 25 && rates['ipwho.is'] <= 2, JSON.stringify({ ...rates, traceRate }));
   });

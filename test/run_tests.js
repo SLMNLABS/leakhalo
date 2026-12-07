@@ -244,8 +244,14 @@ kex=X25519
     assert.strictEqual(classifyConnectionType({ isVpn: true }), 'VPN / Relay');
     assert.strictEqual(classifyConnectionType({ isHosting: true }), 'Datacenter');
     assert.strictEqual(classifyConnectionType({ isp: 'Cloudflare, Inc.' }), 'Datacenter');
+    assert.strictEqual(classifyConnectionType({ isp: 'Cloudflare, Inc.', asn: 'AS13335' }), 'Datacenter');
+    assert.strictEqual(classifyConnectionType({ asn: 'AS13335' }), 'Datacenter');
+    assert.strictEqual(classifyConnectionType({ isp: 'Cloudflare WARP', asn: 'AS13335' }), 'VPN / Relay');
     assert.strictEqual(classifyConnectionType({ isp: 'Hetzner Online GmbH' }), 'Datacenter');
     assert.strictEqual(classifyConnectionType({ type: 'mobile' }), 'Mobile');
+    assert.strictEqual(classifyConnectionType({ type: 'residential' }), 'Unknown');
+    assert.strictEqual(classifyConnectionType({ type: 'isp' }), 'Unknown');
+    assert.strictEqual(classifyConnectionType({ type: 'broadband' }), 'Unknown');
     assert.strictEqual(classifyConnectionType({ isp: 'Comcast Cable' }), 'Unknown');
   });
 
@@ -304,6 +310,9 @@ kex=X25519
 
   test('All HTTPS endpoints in background.js are allowed in manifest CSP connect-src', () => {
     const csp = manifest.content_security_policy.extension_pages;
+    assert(!csp.includes('https://www.cloudflare.com'), 'Unused www.cloudflare.com must stay removed from CSP');
+    assert(!csp.includes('api.seeip.org'), 'Stale api.seeip.org must never return to CSP');
+    assert(!bgCode.includes("method: 'HEAD'"), 'Notification flag check must not use HEAD on chrome-extension:// URLs');
     const origins = new Set((bgCode.match(/https:\/\/[a-z0-9.-]+/gi) || []).map(u => u.toLowerCase()));
     origins.delete('https://slmn-labs.github.io');
     for (const origin of origins) {
@@ -469,11 +478,29 @@ kex=X25519
     const optionsCss = fs.readFileSync(path.join(ROOT, 'options/options.css'), 'utf8');
     assert(optionsHtml.indexOf('<script src="theme.js"></script>') < optionsHtml.indexOf('</head>'), 'theme.js must load in <head>');
     for (const v of ['light', 'dark', 'system']) assert(optionsHtml.includes(`name="optionsTheme" value="${v}"`), `missing ${v} theme choice`);
-    assert(/value="light" checked/.test(optionsHtml), 'light must stay the default');
+    assert(/value="system" checked/.test(optionsHtml), 'system must be the default theme');
+    assert(optionsJs.includes("optionsTheme: 'system'"), 'DEFAULT_SETTINGS.optionsTheme must default to system');
     assert(optionsJs.includes("queueSave('optionsTheme'"), 'theme choice must be saved through UPDATE_SETTINGS');
+    assert(themeJs.includes("let choice = 'system';"), 'theme.js must default to system');
     assert(themeJs.includes('prefers-color-scheme: dark') && themeJs.includes("addEventListener('change'"), 'system theme must follow the OS');
     assert(optionsCss.includes(':root[data-theme="dark"] {'), 'missing dark palette');
     assert(fs.existsSync(path.join(ROOT, 'assets/brand/wordmark-dark.png')), 'missing dark wordmark');
+  });
+
+  test('Privacy docs, sidebar copy, and residential tag cleanup match v1.3.3 behavior', () => {
+    const privacyHtml = fs.readFileSync(path.join(ROOT, 'privacy.html'), 'utf8');
+    const privacyMd = fs.readFileSync(path.join(ROOT, 'PRIVACY.md'), 'utf8');
+    const popupCss = fs.readFileSync(path.join(ROOT, 'popup/popup.css'), 'utf8');
+    for (const [name, doc] of [['privacy.html', privacyHtml], ['PRIVACY.md', privacyMd]]) {
+      assert(!doc.includes('www.cloudflare.com'), `${name} must not mention unused www.cloudflare.com`);
+      assert(!/GeoJS,\s*SeeIP/i.test(doc), `${name} must not list SeeIP as a geolocation provider`);
+      assert(doc.includes('icanhazip') && doc.includes('geoMemoryCache') && doc.includes('altSeen'), `${name} must disclose icanhazip, geoMemoryCache, and altSeen`);
+      assert(/Instant change detection[\s\S]*icanhazip/i.test(doc), `${name} must mention icanhazip in Instant change detection`);
+    }
+    assert(!popupCss.includes('.type-tag.residential'), 'Unused .type-tag.residential CSS must be removed');
+    assert(!popupJs.includes("'residential'"), 'Speculative residential tag branch must be removed from popup.js');
+    assert(optionsHtml.includes('No browsing telemetry · Local storage only'), 'Sidebar footer must accurately state No browsing telemetry');
+    assert(optionsHtml.includes('href="https://t.me/SLMN_LABS"'), 'Publisher link must remain SLMN LABS Telegram');
   });
 
   console.log('\n[6/7] Assets & National Flags Validation:');

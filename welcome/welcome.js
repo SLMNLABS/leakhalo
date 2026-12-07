@@ -1,5 +1,7 @@
 // Welcome page: reads the extension's own state; all provider requests stay in the background.
-const stateKeys = ['latestV4Info', 'latestV6Info', 'probeError', 'isOffline', 'shieldEffective', 'appSettings'];
+const stateKeys = ['latestV4Info', 'latestV6Info', 'probeError', 'isOffline', 'shieldEffective', 'appSettings', 'lastCheckedAt'];
+const sessionKeys = ['lastCheckedAt', 'sessionStale'];
+const STALE_RESULT_MS = 180_000;
 const byId = id => document.getElementById(id);
 const controls = {
   enableNotifications: byId('setNotifications'),
@@ -8,6 +10,15 @@ const controls = {
 };
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let state = {};
+let sessionState = {};
+function isDisplayStale(sessionStale, lastCheckedAt, now = Date.now()) {
+  if (sessionStale === true) return true;
+  return typeof lastCheckedAt === 'number' && lastCheckedAt > 0 && (now - lastCheckedAt > STALE_RESULT_MS);
+}
+function readSessionState() {
+  if (!chrome.storage.session?.get) return Promise.resolve({});
+  return Promise.resolve(chrome.storage.session.get(sessionKeys)).catch(() => ({}));
+}
 let saveChain = Promise.resolve();
 const pendingCounts = new Map();
 let checkFailed = false;
@@ -91,12 +102,14 @@ function formatShownIp(ip, mask) {
 
 function render() {
   const settings = state.appSettings || {};
-  const v4 = state.latestV4Info?.ip ? state.latestV4Info : null;
-  const v6 = state.latestV6Info?.ip ? state.latestV6Info : null;
-  const info = v4 || v6;
   const offline = state.isOffline === true;
-  const failed = !offline && (state.probeError === true || (!info && checkFailed));
-  const loading = !info && !offline && !failed;
+  const effectiveCheckedAt = typeof sessionState.lastCheckedAt === 'number' ? sessionState.lastCheckedAt : state.lastCheckedAt;
+  const stale = !offline && state.probeError !== true && isDisplayStale(sessionState.sessionStale, effectiveCheckedAt);
+  const v4 = !stale && state.latestV4Info?.ip ? state.latestV4Info : null;
+  const v6 = !stale && state.latestV6Info?.ip ? state.latestV6Info : null;
+  const info = v4 || v6;
+  const failed = !offline && !stale && (state.probeError === true || (!info && checkFailed));
+  const loading = stale || (!info && !offline && !failed);
   const pending = info?.pending === true;
   const signature = pending ? `${v4?.ip}|${v4?.pending}|${v6?.ip}|${v6?.pending}` : '';
   if (signature !== pendingSignature) {
@@ -357,22 +370,32 @@ const globe = (() => {
 for (const [key, control] of Object.entries(controls)) control.addEventListener('change', () => queueSave(key, control.checked));
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
   let changed = false;
-  for (const key of stateKeys) {
-    if (changes[key]) { state[key] = changes[key].newValue; changed = true; }
+  if (area === 'local') {
+    for (const key of stateKeys) {
+      if (changes[key]) { state[key] = changes[key].newValue; changed = true; }
+    }
+  } else if (area === 'session') {
+    for (const key of sessionKeys) {
+      if (changes[key]) { sessionState[key] = changes[key].newValue; changed = true; }
+    }
+  } else {
+    return;
   }
-  if (state.latestV4Info?.ip || state.latestV6Info?.ip) {
+  const effectiveCheckedAt = typeof sessionState.lastCheckedAt === 'number' ? sessionState.lastCheckedAt : state.lastCheckedAt;
+  const stale = state.isOffline !== true && state.probeError !== true && isDisplayStale(sessionState.sessionStale, effectiveCheckedAt);
+  if (!stale && (state.latestV4Info?.ip || state.latestV6Info?.ip)) {
     checkFailed = false;
     clearTimeout(firstCheckTimer);
   }
   if (changed) render();
 });
-chrome.storage.local.get(stateKeys).then(data => {
+Promise.all([chrome.storage.local.get(stateKeys), readSessionState()]).then(([data, sess]) => {
   // Events received during the read take precedence over its snapshot.
   state = { ...data, ...state };
-  render();
+  sessionState = { ...(sess || {}), ...sessionState };
   for (const control of Object.values(controls)) control.disabled = false;
+  render();
   setSaveStatus('Saved in this browser');
 }).catch(() => {
   checkFailed = true;
@@ -384,8 +407,12 @@ const firstCheckTimer = setTimeout(() => { checkFailed = true; render(); }, 30_0
 // One check on load also re-enriches a pending result left by an interrupted worker.
 // Not forced: at install the worker is already running its first check, and this joins it.
 chrome.runtime.sendMessage({ type: 'CHECK_NETWORK', force: false }).then(async () => {
-  state = { ...state, ...(await chrome.storage.local.get(stateKeys)) };
-  if (state.latestV4Info?.ip || state.latestV6Info?.ip || state.probeError || state.isOffline) {
+  const [localData, sess] = await Promise.all([chrome.storage.local.get(stateKeys), readSessionState()]);
+  state = { ...state, ...localData };
+  sessionState = { ...sessionState, ...(sess || {}) };
+  const effectiveCheckedAt = typeof sessionState.lastCheckedAt === 'number' ? sessionState.lastCheckedAt : state.lastCheckedAt;
+  const stale = state.isOffline !== true && state.probeError !== true && isDisplayStale(sessionState.sessionStale, effectiveCheckedAt);
+  if ((!stale && (state.latestV4Info?.ip || state.latestV6Info?.ip)) || state.probeError || state.isOffline) {
     clearTimeout(firstCheckTimer);
   }
   render();
