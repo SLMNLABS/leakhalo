@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 (2026-12-18)
+- LeakHalo Security Ring: high-contrast amber and red ring indicators around the toolbar country flag when active checks detect warnings or Country Rules violations, plus a `!` badge for rule alerts.
+- Country Rules (Allowlist / Blocklist): optional country alerts (off by default) with a clear popup banner, toolbar ring/badge, and distinct notification.
+- Smart WebRTC Audit: distinguishes a real leak from a same-provider different route (`Different Route`), detects exposed local LAN IPs (`LAN IP Visible`), recognizes protection enforced by another extension, and replaces `Unknown` with clear states.
+- RAM-Only Session History: optional collapsible list of up to 10 recent IP/country transitions stored strictly in `chrome.storage.session` (RAM only, never written to disk, auto-cleared on browser close), with manual `Clear` and Screenshot Mask support.
+- Latency, Stability & Language Check: shows live connection response time (`ms`) with zero extra requests, optional stability duration timer, and optional browser language vs IP country mismatch check.
+- URL & Privacy Unification: updated `homepage_url`, `setUninstallURL`, `privacy.html`, and `PRIVACY.md` to `slmnlabs.github.io/leakhalo/` and documented all 1.4.0 behaviors.
+- Verified: 50/50 static checks, runtime smoke tests, 99.88% server V8 line coverage, 37/37 fresh Windows Chromium live E2E tests, and manual Windows Chrome verification.
+
 ## 1.3.3 (2026-12-04)
 - Watcher resilience: Cloudflare-first priority with session-persisted tiered cooldowns, IP validation before accepting HTTP 200 traces (preventing captive-portal false outages), single-request dual-stack `ipv4.icanhazip.com` switching, guarded `lastTraceKey` resets, startup probe deduplication, and watchdog `probeGeneration` increments.
 - Non-blocking IPv4 & session sync: immediate IPv4 storage/toolbar update mid-probe while `activeProbePromise` completes IPv6 checks, IPv6-only outage guards, false Split-Route prevention on VPN switches, smart `v6MissCount` rest, exit-IP-scoped 429 cooldown clears, hedged IPv4/GeoIP discovery, and `chrome.storage.session` sync across popup and onboarding.

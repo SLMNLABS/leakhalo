@@ -19,6 +19,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   const setRouteWarning = document.getElementById('setRouteWarning');
   const setShowMap = document.getElementById('setShowMap');
   const setShowTimeZone = document.getElementById('setShowTimeZone');
+  const setShowLanguageCheck = document.getElementById('setShowLanguageCheck');
+  const setToolbarRing = document.getElementById('setToolbarRing');
+  const setShowStabilityTimer = document.getElementById('setShowStabilityTimer');
+  const setSessionHistory = document.getElementById('setSessionHistory');
+  const setCountryRuleMode = document.getElementById('setCountryRuleMode');
+  const countryRuleControls = document.getElementById('countryRuleControls');
+  const countryRuleInput = document.getElementById('countryRuleInput');
+  const countryRuleAddBtn = document.getElementById('countryRuleAddBtn');
+  const countryRuleHint = document.getElementById('countryRuleHint');
+  const countryRuleChips = document.getElementById('countryRuleChips');
   const setAntiLeakShield = document.getElementById('setAntiLeakShield');
   const setAntiLeakPolicy = document.getElementById('setAntiLeakPolicy');
   const setDnsPrefetchBlock = document.getElementById('setDnsPrefetchBlock');
@@ -68,8 +78,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     enableNotifications: true,
     notifyIPv6: true,
     warnRouteDivergence: false,
+    countryRuleMode: 'off',
+    countryRuleList: [],
+    enableSessionHistory: true,
     showMap: true,
     showTimeZone: false,
+    showLanguageCheck: false,
+    enableToolbarRing: true,
+    showStabilityTimer: false,
     badgeMode: 'flag',
     optionsTheme: 'system',
     maskIp: false
@@ -81,14 +97,119 @@ document.addEventListener('DOMContentLoaded', async () => {
     enableAutoRefresh: setAutoRefresh,
     enableFastDetection: setFastDetection,
     warnRouteDivergence: setRouteWarning,
+    countryRuleMode: setCountryRuleMode,
+    enableSessionHistory: setSessionHistory,
     showMap: setShowMap,
     showTimeZone: setShowTimeZone,
+    showLanguageCheck: setShowLanguageCheck,
+    enableToolbarRing: setToolbarRing,
+    showStabilityTimer: setShowStabilityTimer,
     enableAntiLeakShield: setAntiLeakShield,
     antiLeakPolicy: setAntiLeakPolicy,
     enableDnsPrefetchBlock: setDnsPrefetchBlock,
     enableWebRtcScan: setWebRtcScan
   };
-  const OPT_IN = ['warnRouteDivergence', 'showTimeZone'];
+  const OPT_IN = ['warnRouteDivergence', 'showTimeZone', 'showLanguageCheck', 'showStabilityTimer'];
+  const PSEUDO_COUNTRY_CODES = new Set(['XX', 'ZZ', 'T1', 'A1', 'A2', 'O1', 'EU', 'AP']);
+  const regionNames = (() => {
+    try { return new Intl.DisplayNames(['en'], { type: 'region' }); } catch (e) { return null; }
+  })();
+  let currentCountryRuleList = [];
+
+  function normalizeCountryCode(raw) {
+    if (typeof raw !== 'string') return '';
+    const upper = raw.trim().toUpperCase();
+    return /^[A-Z]{2}$/.test(upper) && !PSEUDO_COUNTRY_CODES.has(upper) ? upper : '';
+  }
+
+  function sanitizeCountryList(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of list) {
+      const code = normalizeCountryCode(raw);
+      if (code && !seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+        if (out.length >= 100) break;
+      }
+    }
+    return out;
+  }
+
+  function countryDisplayName(code) {
+    if (code === 'PS') return 'Palestine';
+    if (regionNames) {
+      try {
+        const name = regionNames.of(code);
+        if (name && name !== code) return name;
+      } catch (e) {}
+    }
+    return code;
+  }
+
+  function renderCountryRuleChips(list) {
+    currentCountryRuleList = sanitizeCountryList(list);
+    if (!countryRuleChips) return;
+    const active = setCountryRuleMode?.value !== 'off';
+    const nodes = currentCountryRuleList.map((code) => {
+      const chip = document.createElement('span');
+      chip.className = 'country-chip';
+      const codeEl = document.createElement('span');
+      codeEl.className = 'country-chip-code';
+      codeEl.textContent = code;
+      const nameEl = document.createElement('span');
+      nameEl.textContent = countryDisplayName(code);
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'country-chip-remove';
+      rmBtn.textContent = '×';
+      rmBtn.disabled = !active;
+      rmBtn.setAttribute('aria-label', `Remove ${countryDisplayName(code)} (${code})`);
+      rmBtn.addEventListener('click', () => {
+        if (setCountryRuleMode?.value === 'off') return;
+        const nextList = currentCountryRuleList.filter(c => c !== code);
+        renderCountryRuleChips(nextList);
+        queueSave('countryRuleList', nextList);
+      });
+      chip.append(codeEl, nameEl, rmBtn);
+      return chip;
+    });
+    countryRuleChips.replaceChildren(...nodes);
+    if (countryRuleHint) {
+      if (active && !currentCountryRuleList.length) {
+        countryRuleHint.textContent = 'Add at least one 2-letter ISO country code to activate this rule.';
+      } else if (!active) {
+        countryRuleHint.textContent = '';
+      }
+    }
+  }
+
+  function addCountryCodesFromInput() {
+    if (!countryRuleInput || setCountryRuleMode?.value === 'off') return;
+    const tokens = countryRuleInput.value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+    if (!tokens.length) return;
+    const next = [...currentCountryRuleList];
+    const invalid = [];
+    for (const token of tokens) {
+      const code = normalizeCountryCode(token);
+      if (!code) {
+        invalid.push(token);
+      } else if (!next.includes(code) && next.length < 100) {
+        next.push(code);
+      }
+    }
+    countryRuleInput.value = '';
+    if (invalid.length && countryRuleHint) {
+      countryRuleHint.textContent = `Ignored invalid code(s): ${invalid.join(', ')} (use 2-letter ISO codes).`;
+    } else if (countryRuleHint) {
+      countryRuleHint.textContent = '';
+    }
+    if (JSON.stringify(next) !== JSON.stringify(currentCountryRuleList)) {
+      renderCountryRuleChips(next);
+      queueSave('countryRuleList', next);
+    }
+  }
   const pendingCounts = new Map();
   let saveChain = Promise.resolve();
   let lastKnownSettings = {};
@@ -129,6 +250,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     const notifOn = !!setNotifications?.checked;
     if (setNotifyIPv6) setNotifyIPv6.disabled = !notifOn;
     notifyIpv6Row?.classList.toggle('is-disabled', !notifOn);
+
+    const ruleActive = setCountryRuleMode?.value !== 'off';
+    countryRuleControls?.classList.toggle('is-disabled', !ruleActive);
+    if (countryRuleInput) countryRuleInput.disabled = !ruleActive;
+    if (countryRuleAddBtn) countryRuleAddBtn.disabled = !ruleActive;
+    if (countryRuleChips) {
+      for (const btn of countryRuleChips.querySelectorAll('.country-chip-remove')) {
+        btn.disabled = !ruleActive;
+      }
+    }
+    if (countryRuleHint) {
+      if (ruleActive && !currentCountryRuleList.length) {
+        countryRuleHint.textContent = 'Add at least one 2-letter ISO country code to activate this rule.';
+      } else if (!ruleActive) {
+        countryRuleHint.textContent = '';
+      }
+    }
   }
 
   function selectPolicy(val) {
@@ -148,6 +286,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         : 'disable_non_proxied_udp';
       control.value = val;
       syncPolicyCards(val);
+    } else if (key === 'countryRuleMode') {
+      control.value = ['off', 'allow', 'block'].includes(settings.countryRuleMode) ? settings.countryRuleMode : 'off';
     } else {
       control.checked = OPT_IN.includes(key) ? settings[key] === true : settings[key] !== false;
     }
@@ -157,6 +297,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     for (const key of Object.keys(fields)) {
       if (skipPending && pendingCounts.has(key)) continue;
       applyField(key, settings);
+    }
+    if (!skipPending || !pendingCounts.has('countryRuleList')) {
+      renderCountryRuleChips(settings.countryRuleList);
     }
     if (!skipPending || !pendingCounts.has('badgeMode')) {
       const badgeMode = ['flag', 'text', 'off'].includes(settings.badgeMode) ? settings.badgeMode : 'flag';
@@ -384,10 +527,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const validChoices = {
           antiLeakPolicy: ['disable_non_proxied_udp', 'default_public_interface_only'],
           badgeMode: ['flag', 'text', 'off'],
-          optionsTheme: ['light', 'dark', 'system']
+          optionsTheme: ['light', 'dark', 'system'],
+          countryRuleMode: ['off', 'allow', 'block']
         };
         const hasValidKey = Object.entries(parsed).some(([k, v]) => {
           if (!(k in DEFAULT_SETTINGS)) return false;
+          if (k === 'countryRuleList') return Array.isArray(v);
           if (k in validChoices) return validChoices[k].includes(v);
           return typeof v === 'boolean';
         });
@@ -510,11 +655,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  // Country rule chip input listeners
+  countryRuleAddBtn?.addEventListener('click', addCountryCodesFromInput);
+  countryRuleInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCountryCodesFromInput();
+    }
+  });
+
   // Change Listeners
   for (const [key, control] of Object.entries(fields)) {
+    if (!control) continue;
     control.addEventListener('change', () => {
-      if (['enableAntiLeakShield', 'enableAutoRefresh', 'enableNotifications'].includes(key)) updateDependentControls();
-      queueSave(key, key === 'antiLeakPolicy' ? control.value : control.checked);
+      if (['enableAntiLeakShield', 'enableAutoRefresh', 'enableNotifications', 'countryRuleMode'].includes(key)) updateDependentControls();
+      queueSave(key, (key === 'antiLeakPolicy' || key === 'countryRuleMode') ? control.value : control.checked);
     });
   }
   for (const radio of badgeRadios) {

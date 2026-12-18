@@ -502,6 +502,100 @@ test('options.js policy card click, import config trigger, and initial hash navi
   clock.clearAll();
 });
 
+test('v1.4.0 options.js Country Rules chips/mode, Toolbar Ring, Language Check, Stability Timer, Session History, & JSON import', async () => {
+  const clock = createClock();
+  const h = createOptionsHarness({ clock });
+  await h.init();
+
+  const modeSelect = h.document.getElementById('setCountryRuleMode');
+  const controls = h.document.getElementById('countryRuleControls');
+  const input = h.document.getElementById('countryRuleInput');
+  const addBtn = h.document.getElementById('countryRuleAddBtn');
+  const hint = h.document.getElementById('countryRuleHint');
+  const chips = h.document.getElementById('countryRuleChips');
+
+  // Default mode is off -> controls disabled
+  assert.equal(modeSelect.value, 'off');
+  assert.equal(controls.classList.contains('is-disabled'), true);
+  assert.equal(input.disabled, true);
+  assert.equal(addBtn.disabled, true);
+
+  // Switch to blocklist -> controls enabled & hint prompts adding ISO code
+  modeSelect.value = 'block';
+  modeSelect.dispatchEvent(new DOMEvent('change', { bubbles: true }));
+  await clock.flush();
+  assert.equal(controls.classList.contains('is-disabled'), false);
+  assert.equal(input.disabled, false);
+  assert.match(hint.textContent, /Add at least one 2-letter ISO/);
+
+  // Add valid + invalid + duplicate + PS + unmapped AA codes via Enter & Add button
+  input.value = 'ir, de, XX, invalid, ps, IR, qz';
+  input.dispatchEvent(new DOMEvent('keydown', { key: 'Enter', bubbles: true }));
+  await clock.flush();
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, ['IR', 'DE', 'PS', 'QZ']);
+  assert.match(hint.textContent, /Ignored invalid code/);
+  assert.match(chips.textContent, /Palestine/);
+
+  // Add another valid code via button click -> hint clears
+  input.value = 'nl';
+  addBtn.click();
+  await clock.flush();
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, ['IR', 'DE', 'PS', 'QZ', 'NL']);
+  assert.equal(hint.textContent, '');
+
+  // Remove chip 'DE'
+  const removeBtns = chips.querySelectorAll('.country-chip-remove');
+  assert.equal(removeBtns.length, 5);
+  removeBtns[1].click();
+  await clock.flush();
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, ['IR', 'PS', 'QZ', 'NL']);
+
+  // Toggle new v1.4.0 switches
+  h.document.getElementById('setToolbarRing').click();
+  h.document.getElementById('setShowLanguageCheck').click();
+  h.document.getElementById('setShowStabilityTimer').click();
+  h.document.getElementById('setSessionHistory').click();
+  await clock.flush();
+  assert.equal(h.mock.state.localData.appSettings.enableToolbarRing, false);
+  assert.equal(h.mock.state.localData.appSettings.showLanguageCheck, true);
+  assert.equal(h.mock.state.localData.appSettings.showStabilityTimer, true);
+  assert.equal(h.mock.state.localData.appSettings.enableSessionHistory, false);
+
+  // Import JSON with countryRuleMode & countryRuleList
+  const importInput = h.document.getElementById('importConfigInput');
+  importInput.files = [{
+    size: 200,
+    text: async () => JSON.stringify({ countryRuleMode: 'allow', countryRuleList: ['US', 'GB'], enableToolbarRing: true })
+  }];
+  importInput.dispatchEvent(new DOMEvent('change', { bubbles: true }));
+  await clock.flush();
+  assert.equal(modeSelect.value, 'allow');
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, ['US', 'GB']);
+
+  // Switch back to off -> chip remove buttons become disabled and clicking them is a no-op
+  modeSelect.value = 'off';
+  modeSelect.dispatchEvent(new DOMEvent('change', { bubbles: true }));
+  await clock.flush();
+  const disabledRemove = chips.querySelector('.country-chip-remove');
+  assert.equal(disabledRemove.disabled, true);
+  disabledRemove.click();
+  addBtn.click();
+  await clock.flush();
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, ['US', 'GB']);
+
+  // Reset defaults clears countryRuleMode/List and restores v1.4.0 defaults
+  h.document.getElementById('resetDefaultsBtn').click();
+  await clock.flush();
+  assert.equal(h.mock.state.localData.appSettings.countryRuleMode, 'off');
+  assert.deepEqual(h.mock.state.localData.appSettings.countryRuleList, []);
+  assert.equal(h.mock.state.localData.appSettings.enableSessionHistory, true);
+  assert.equal(h.mock.state.localData.appSettings.enableToolbarRing, true);
+  assert.equal(h.mock.state.localData.appSettings.showLanguageCheck, false);
+  assert.equal(h.mock.state.localData.appSettings.showStabilityTimer, false);
+
+  clock.clearAll();
+});
+
 if (require.main === module) {
   run().then(r => process.exit(r.failed > 0 ? 1 : 0));
 }

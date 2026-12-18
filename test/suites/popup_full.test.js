@@ -479,7 +479,17 @@ test('popup.js webrtc shield off click, IPv4-mapped canonicalIp, and balanced pr
   webrtcItem.click();
   await clock.flush();
 
-  // 2. Storage update with balanced mode and no leak -> protected state
+  // 2. Storage update with balanced mode and matching candidate -> protected state
+  h.window.RTCPeerConnection = class extends h.window.RTCPeerConnection {
+    async createOffer() {
+      clock.setTimeout(() => {
+        this.onicecandidate?.({ candidate: { address: '198.51.100.1', candidate: 'candidate:1 1 UDP 1 198.51.100.1 5000 typ srflx' } });
+        this.iceGatheringState = 'complete';
+        this.onicegatheringstatechange?.();
+      }, 5);
+      return { type: 'offer', sdp: '' };
+    }
+  };
   await h.mock.chrome.storage.local.set({
     appSettings: {
       enableAntiLeakShield: true,
@@ -491,7 +501,7 @@ test('popup.js webrtc shield off click, IPv4-mapped canonicalIp, and balanced pr
     latestV4Info: { ip: '198.51.100.1', countryCode: 'US', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' }
   });
   await clock.flush();
-  await clock.tick(3000);
+  await clock.tick(100);
   await clock.flush();
   assert.equal(h.document.getElementById('webrtcStatus').innerText, 'Policy Active');
 
@@ -943,6 +953,453 @@ test('v1.3.3 popup.js storage.session sync, sessionStale checking state, paused 
   hSessErr.mock.hooks.storageSessionGetReject = new Error('session unavailable');
   await hSessErr.init();
   assert.equal(hSessErr.document.getElementById('v4Ip').innerText, '198.51.100.88');
+
+  clock.clearAll();
+});
+
+test('v1.4.0 Item 3 popup Smart WebRTC classification (Different Route, Real Leak, LAN IP Visible, 4 explicit states & click-to-retry)', async () => {
+  const clock = createClock();
+
+  // 1. Different Route (same country + same ISP/ASN from RESOLVE_IP_GEO) -> amber Different Route + WEBRTC_AUDIT_RESULT
+  const auditMessages = [];
+  const hDiff = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true, maskIp: false }
+    },
+    rtcCandidates: [
+      { address: '203.0.113.20', candidate: 'candidate:1 1 UDP 1 203.0.113.20 5000 typ srflx' }
+    ]
+  });
+  hDiff.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') {
+      return { status: 'ok', geo: { ip: msg.ip, countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' } };
+    }
+    if (msg.type === 'WEBRTC_AUDIT_RESULT') auditMessages.push(msg);
+    if (msg.type === 'UPDATE_SETTINGS') {
+      const next = { ...(hDiff.mock.state.localData.appSettings || {}), ...(msg.patch || {}) };
+      await hDiff.mock.chrome.storage.local.set({ appSettings: next });
+      return { status: 'ok', settings: next };
+    }
+    return { status: 'ok' };
+  };
+  await hDiff.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hDiff.document.getElementById('webrtcStatus').innerText, 'Different Route');
+  assert.equal(hDiff.document.getElementById('webrtcDot').className, 'sec-dot amber');
+  assert.ok(auditMessages.some(m => m.status === 'different_route' && m.hasDifferentRoute === true && m.hasPublicLeak === false));
+  // Toggling mask mode refreshes cached Different Route tooltip
+  hDiff.document.getElementById('maskToggleBtn').click();
+  await clock.flush();
+  assert.match(hDiff.document.getElementById('webrtcItem').title, /203\.0\.•••\.•••/);
+
+  // Balanced ON + Different Route click opens options page
+  const hDiffBal = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' },
+      latestV6Info: null,
+      shieldEffective: true,
+      appSettings: { enableAntiLeakShield: true, antiLeakPolicy: 'default_public_interface_only', enableWebRtcScan: true }
+    },
+    rtcCandidates: [{ address: '203.0.113.20', candidate: 'candidate:1 1 UDP 1 203.0.113.20 5000 typ srflx' }]
+  });
+  hDiffBal.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') return { status: 'ok', geo: { ip: msg.ip, countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' } };
+    return { status: 'ok' };
+  };
+  await hDiffBal.init();
+  await clock.tick(50);
+  await clock.flush();
+  hDiffBal.document.getElementById('webrtcItem').click();
+  assert.equal(hDiffBal.mock.state.openedOptionsCount, 1);
+
+  // 2. Real Leak (different country from RESOLVE_IP_GEO) -> red Leak Detected
+  const hRealLeak = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN', asn: 'AS39351' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    },
+    rtcCandidates: [
+      { address: '203.0.113.99', candidate: 'candidate:1 1 UDP 1 203.0.113.99 5000 typ srflx' }
+    ]
+  });
+  hRealLeak.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') {
+      return { status: 'ok', geo: { ip: msg.ip, countryCode: 'IR', country: 'Iran', isp: 'HomeISP', asn: 'AS12880' } };
+    }
+    return { status: 'ok' };
+  };
+  await hRealLeak.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hRealLeak.document.getElementById('webrtcStatus').innerText, 'Leak Detected');
+
+  // 3. LAN IP Visible (RFC1918 & ULA exposed, mDNS .local & 127.0.0.1 ignored) -> amber LAN IP Visible
+  const lanAudits = [];
+  const hLan = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true, maskIp: false }
+    },
+    rtcCandidates: [
+      { address: '198.51.100.10', candidate: 'candidate:1 1 UDP 1 198.51.100.10 5000 typ srflx raddr 192.168.1.42' },
+      { address: 'abc123.local', candidate: 'candidate:2 1 UDP 1 abc123.local 5000 typ host' },
+      { address: '127.0.0.1', candidate: 'candidate:3 1 UDP 1 127.0.0.1 5000 typ host' },
+      { address: 'fd12:3456::1', candidate: 'candidate:4 1 UDP 1 fd12:3456::1 5000 typ host' }
+    ]
+  });
+  hLan.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'WEBRTC_AUDIT_RESULT') lanAudits.push(msg);
+    if (msg.type === 'UPDATE_SETTINGS') {
+      const next = { ...(hLan.mock.state.localData.appSettings || {}), ...(msg.patch || {}) };
+      await hLan.mock.chrome.storage.local.set({ appSettings: next });
+      return { status: 'ok', settings: next };
+    }
+    return { status: 'ok' };
+  };
+  await hLan.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hLan.document.getElementById('webrtcStatus').innerText, 'LAN IP Visible');
+  assert.match(hLan.document.getElementById('webrtcItem').title, /192\.168\.1\.42/);
+  assert.ok(!hLan.document.getElementById('webrtcItem').title.includes('127.0.0.1'));
+  assert.ok(lanAudits.some(m => m.status === 'lan_visible' && m.hasLanVisible === true));
+  // Mask toggle hides LAN IP in tooltip too
+  hLan.document.getElementById('maskToggleBtn').click();
+  await clock.flush();
+  assert.match(hLan.document.getElementById('webrtcItem').title, /192\.168\.•••\.•••/);
+
+  // 4. State A — Protected (External) when another extension sets disable_non_proxied_udp
+  const hExt = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States' },
+      latestV6Info: null,
+      shieldEffective: false,
+      webRtcPolicyState: { value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_other_extensions' },
+      appSettings: { enableAntiLeakShield: true, enableWebRtcScan: true }
+    }
+  });
+  await hExt.init();
+  assert.equal(hExt.document.getElementById('webrtcStatus').innerText, 'Protected (External)');
+  assert.equal(hExt.document.getElementById('webrtcDot').className, 'sec-dot green');
+  assert.equal(hExt.document.getElementById('shieldStatusText').innerText, 'EXTERNAL');
+  assert.equal(hExt.document.getElementById('shieldDot').className, 'sec-dot green');
+
+  // 5. State B — No Public IP (STUN Blocked) when ICE gathering completes cleanly with 0 public candidates
+  const hBlocked = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    },
+    rtcCandidates: [] // immediately fires iceGatheringState = 'complete' with 0 candidates
+  });
+  await hBlocked.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hBlocked.document.getElementById('webrtcStatus').innerText, 'No Public IP (STUN Blocked)');
+  assert.equal(hBlocked.document.getElementById('webrtcDot').className, 'sec-dot slate');
+
+  // 6. State C — Probe Timed Out after 3800ms + Click-to-Retry succeeds immediately
+  let retryAttempt = 0;
+  const hTimeout = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    }
+  });
+  hTimeout.window.RTCPeerConnection = class extends hTimeout.window.RTCPeerConnection {
+    async createOffer() {
+      retryAttempt++;
+      if (retryAttempt >= 2) {
+        clock.setTimeout(() => {
+          this.onicecandidate?.({ candidate: { address: '198.51.100.10', candidate: 'candidate:1 1 UDP 1 198.51.100.10 5000 typ srflx' } });
+          this.onicecandidate?.({ candidate: null });
+        }, 10);
+      }
+      return { type: 'offer', sdp: '' };
+    }
+  };
+  await hTimeout.init();
+  assert.equal(hTimeout.document.getElementById('webrtcStatus').innerText, 'Probing...');
+  await clock.tick(3900);
+  await clock.flush();
+  assert.equal(hTimeout.document.getElementById('webrtcStatus').innerText, 'Probe Timed Out');
+  assert.equal(hTimeout.document.getElementById('webrtcItem').getAttribute('role'), 'button');
+  // Click to retry -> immediately runs attempt 2 and resolves Clean!
+  hTimeout.document.getElementById('webrtcItem').click();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hTimeout.document.getElementById('webrtcStatus').innerText, 'No Leak Seen');
+
+  // 7. State D — Offline & Waiting for IP (never shows ambiguous Unknown)
+  const hOff = createPopupHarness({
+    clock,
+    initialLocal: { isOffline: true, latestV4Info: null, latestV6Info: null, appSettings: { enableWebRtcScan: true } }
+  });
+  await hOff.init();
+  assert.equal(hOff.document.getElementById('webrtcStatus').innerText, 'Offline');
+
+  const hWait = createPopupHarness({
+    clock,
+    initialLocal: { v4Unverified: true, latestV4Info: { ip: '198.51.100.10', countryCode: 'US' }, appSettings: { enableWebRtcScan: true } }
+  });
+  await hWait.init();
+  assert.equal(hWait.document.getElementById('webrtcStatus').innerText, 'Waiting for IP');
+
+  clock.clearAll();
+});
+
+test('v1.4.0 Item 7 (Country Rule banner), Item 8 (RAM-only History drawer), Item 9 (Latency & Language), & Item 13 (Stability timer)', async () => {
+  const clock = createClock();
+  const now = clock.now();
+  let clearHistoryCalled = false;
+
+  const h = createPopupHarness({
+    clock,
+    uiLanguage: 'en-US',
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'DE', country: 'Germany', city: 'Frankfurt', isp: 'TestISP', asn: 'AS64500', timezone: 'Europe/Berlin' },
+      latestV6Info: { ip: '2001:db8::1', countryCode: 'US', country: 'United States', city: 'New York', isp: 'V6ISP', asn: 'AS64501', timezone: 'America/New_York' },
+      shieldEffective: true,
+      appSettings: {
+        enableAntiLeakShield: true,
+        enableSessionHistory: true,
+        showLanguageCheck: true,
+        showStabilityTimer: true,
+        countryRuleMode: 'block',
+        countryRuleList: ['DE'],
+        maskIp: false
+      }
+    },
+    initialSession: {
+      lastCheckedAt: now,
+      lastLatencyMs: 48,
+      connectionStableSince: now - (72 * 60_000),
+      sessionHistory: [
+        { ip: '198.51.100.10', countryCode: 'DE', country: 'Germany', family: 'v4', ts: now - 5_000 },
+        { ip: '2001:db8::1', countryCode: 'US', country: 'United States', family: 'v6', ts: now - 12_000 }
+      ]
+    }
+  });
+  h.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'CLEAR_SESSION_HISTORY') {
+      clearHistoryCalled = true;
+      await h.mock.chrome.storage.session.remove('sessionHistory');
+      return { status: 'ok' };
+    }
+    if (msg.type === 'UPDATE_SETTINGS') {
+      const next = { ...(h.mock.state.localData.appSettings || {}), ...(msg.patch || {}) };
+      await h.mock.chrome.storage.local.set({ appSettings: next });
+      return { status: 'ok', settings: next };
+    }
+    return { status: 'ok' };
+  };
+  await h.init();
+
+  // Item 7: High-contrast red Country Rule alert banner + Settings button
+  assert.equal(h.document.getElementById('countryRuleAlert').style.display, 'flex');
+  assert.match(h.document.getElementById('countryRuleAlertBody').textContent, /DE \(Germany\) is on your blocklist/);
+  h.document.getElementById('countryRuleSettingsBtn').click();
+  assert.equal(h.mock.state.openedOptionsCount, 1);
+
+  // Switch to allowlist mode -> alert message updates
+  await h.mock.chrome.storage.local.set({
+    appSettings: { ...h.mock.state.localData.appSettings, countryRuleMode: 'allow', countryRuleList: ['NL'] }
+  });
+  await clock.flush();
+  assert.match(h.document.getElementById('countryRuleAlertBody').textContent, /not in your allowed countries/);
+
+  // Compliant allowlist hides banner
+  await h.mock.chrome.storage.local.set({
+    appSettings: { ...h.mock.state.localData.appSettings, countryRuleMode: 'allow', countryRuleList: ['DE', 'US'] }
+  });
+  await clock.flush();
+  assert.equal(h.document.getElementById('countryRuleAlert').style.display, 'none');
+
+  // Item 9: Latency pill tiers (fast <120, medium 120-350, slow >350) & Language check (mismatch DE vs match US)
+  assert.equal(h.document.getElementById('latencyPill').textContent, '48 ms');
+  assert.ok(h.document.getElementById('latencyPill').classList.contains('fast'));
+  await h.mock.chrome.storage.session.set({ lastLatencyMs: 210 });
+  await clock.flush();
+  assert.ok(h.document.getElementById('latencyPill').classList.contains('medium'));
+  await h.mock.chrome.storage.session.set({ lastLatencyMs: 520 });
+  await clock.flush();
+  assert.ok(h.document.getElementById('latencyPill').classList.contains('slow'));
+
+  assert.equal(h.document.getElementById('v4LangRow').style.display, 'flex');
+  assert.match(h.document.getElementById('v4Lang').innerText, /Mismatch \(en vs DE: de\)/);
+  assert.equal(h.document.getElementById('v6LangRow').style.display, 'flex');
+  assert.match(h.document.getElementById('v6Lang').innerText, /Match \(en\)/);
+
+  // Unmapped country hides language check row (zero false positives)
+  await h.mock.chrome.storage.local.set({
+    latestV4Info: { ...h.mock.state.localData.latestV4Info, countryCode: 'AQ', country: 'Antarctica' }
+  });
+  await clock.flush();
+  assert.equal(h.document.getElementById('v4LangRow').style.display, 'none');
+  await h.mock.chrome.storage.local.set({
+    latestV4Info: { ...h.mock.state.localData.latestV4Info, countryCode: 'DE', country: 'Germany' }
+  });
+  await clock.flush();
+
+  // Item 13: Stability timer displays Stable 1h 12m, then Stable 14m, Stable <1m, Stable 2h
+  assert.equal(h.document.getElementById('stabilityPill').textContent, 'Stable 1h 12m');
+  await h.mock.chrome.storage.session.set({ connectionStableSince: clock.now() - (14 * 60_000) });
+  await clock.flush();
+  assert.equal(h.document.getElementById('stabilityPill').textContent, 'Stable 14m');
+  await h.mock.chrome.storage.session.set({ connectionStableSince: clock.now() - 10_000 });
+  await clock.flush();
+  assert.equal(h.document.getElementById('stabilityPill').textContent, 'Stable <1m');
+  await h.mock.chrome.storage.session.set({ connectionStableSince: clock.now() - (120 * 60_000) });
+  await clock.flush();
+  assert.equal(h.document.getElementById('stabilityPill').textContent, 'Stable 2h');
+
+  // Item 8: Collapsible history drawer (closed by default, respects mask mode, Clear button works, hidden when disabled)
+  const drawer = h.document.getElementById('historyDrawer');
+  assert.equal(drawer.hasAttribute('open'), false, 'History drawer closed by default');
+  assert.equal(h.document.getElementById('historyTitle').textContent, 'Session history (2)');
+  assert.match(h.document.getElementById('historyList').textContent, /198\.51\.100\.10/);
+  assert.match(h.document.getElementById('historyList').textContent, /2001:db8::1/);
+
+  // Mask mode masks IPs inside session history rows too
+  h.document.getElementById('maskToggleBtn').click();
+  await clock.flush();
+  assert.match(h.document.getElementById('historyList').textContent, /198\.51\.•••\.•••/);
+
+  // Clear history button sends CLEAR_SESSION_HISTORY and shows empty state
+  h.document.getElementById('clearHistoryBtn').click();
+  await clock.flush();
+  assert.equal(clearHistoryCalled, true);
+  assert.equal(h.document.getElementById('historyTitle').textContent, 'Session history (0)');
+  assert.match(h.document.getElementById('historyList').textContent, /No changes in this browser session yet/);
+
+  // Disabling enableSessionHistory hides drawer completely
+  await h.mock.chrome.storage.local.set({
+    appSettings: { ...h.mock.state.localData.appSettings, enableSessionHistory: false, showLanguageCheck: false, showStabilityTimer: false }
+  });
+  await clock.flush();
+  assert.equal(drawer.style.display, 'none');
+  assert.equal(h.document.getElementById('v4LangRow').style.display, 'none');
+  assert.equal(h.document.getElementById('stabilityPill').style.display, 'none');
+
+  clock.clearAll();
+});
+
+test('v1.4.0 QA regression: pending exit GeoIP waits before WebRTC classification and short ISP tokens do not false-match', async () => {
+  const clock = createClock();
+  const auditMessages = [];
+
+  // 1. Mid-probe IPv4 pending: true -> waits (no red leak / no WEBRTC_AUDIT_RESULT), then transitions cleanly to Different Route
+  const hPendingV4 = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '203.0.113.44', countryCode: '', country: 'Locating...', isp: 'N/A', asn: 'N/A', pending: true },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    },
+    rtcCandidates: [
+      { address: '203.0.113.45', candidate: 'candidate:1 1 UDP 1 203.0.113.45 5000 typ srflx' }
+    ]
+  });
+  hPendingV4.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') {
+      return { status: 'ok', geo: { ip: msg.ip, countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' } };
+    }
+    if (msg.type === 'WEBRTC_AUDIT_RESULT') auditMessages.push(msg);
+    return { status: 'ok' };
+  };
+  await hPendingV4.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hPendingV4.document.getElementById('webrtcStatus').innerText, 'Waiting for IP', 'Must wait while exit IPv4 GeoIP is pending');
+  assert.equal(auditMessages.length, 0, 'Must not emit premature WEBRTC_AUDIT_RESULT while GeoIP is pending');
+
+  // GeoIP settles (pending: false) with same country/ASN -> re-evaluates and classifies as amber Different Route
+  await hPendingV4.mock.chrome.storage.local.set({
+    latestV4Info: { ip: '203.0.113.44', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351', pending: false }
+  });
+  await clock.flush();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hPendingV4.document.getElementById('webrtcStatus').innerText, 'Different Route');
+  assert.equal(hPendingV4.document.getElementById('webrtcDot').className, 'sec-dot amber');
+  assert.ok(auditMessages.some(m => m.status === 'different_route' && m.hasPublicLeak === false && m.hasDifferentRoute === true));
+  assert.ok(!auditMessages.some(m => m.hasPublicLeak === true), 'Never emitted sticky red leak');
+
+  // 2. IPv6 pending: true also waits until GeoIP resolves before running WebRTC classification
+  const hPendingV6 = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '203.0.113.44', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351', pending: false },
+      latestV6Info: { ip: '2001:db8::44', countryCode: '', country: 'Locating...', isp: 'N/A', asn: 'N/A', pending: true },
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    },
+    rtcCandidates: [
+      { address: '2001:db8::45', candidate: 'candidate:1 1 UDP 1 2001:db8::45 5000 typ srflx' }
+    ]
+  });
+  hPendingV6.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') {
+      return { status: 'ok', geo: { ip: msg.ip, countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351' } };
+    }
+    return { status: 'ok' };
+  };
+  await hPendingV6.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hPendingV6.document.getElementById('webrtcStatus').innerText, 'Waiting for IP', 'Must wait while exit IPv6 GeoIP is pending');
+
+  await hPendingV6.mock.chrome.storage.local.set({
+    latestV6Info: { ip: '2001:db8::44', countryCode: 'DE', country: 'Germany', isp: 'Mullvad VPN AB', asn: 'AS39351', pending: false }
+  });
+  await clock.flush();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hPendingV6.document.getElementById('webrtcStatus').innerText, 'Different Route');
+
+  // 3. Short ISP token (<4 chars) must not false-match via substring includes()
+  const hShortIsp = createPopupHarness({
+    clock,
+    initialLocal: {
+      latestV4Info: { ip: '198.51.100.10', countryCode: 'US', country: 'United States', isp: 'Comcast Cable', asn: 'AS7922' },
+      latestV6Info: null,
+      shieldEffective: false,
+      appSettings: { enableAntiLeakShield: false, enableWebRtcScan: true }
+    },
+    rtcCandidates: [
+      { address: '203.0.113.88', candidate: 'candidate:1 1 UDP 1 203.0.113.88 5000 typ srflx' }
+    ]
+  });
+  hShortIsp.mock.hooks.sendMessageHandler = async (msg) => {
+    if (msg.type === 'RESOLVE_IP_GEO') {
+      return { status: 'ok', geo: { ip: msg.ip, countryCode: 'US', country: 'United States', isp: 'Com', asn: 'AS64599' } };
+    }
+    return { status: 'ok' };
+  };
+  await hShortIsp.init();
+  await clock.tick(50);
+  await clock.flush();
+  assert.equal(hShortIsp.document.getElementById('webrtcStatus').innerText, 'Leak Detected', 'Short 3-char ISP token must not substring-match unrelated ISP');
 
   clock.clearAll();
 });

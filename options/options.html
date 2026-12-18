@@ -188,6 +188,29 @@
             </span>
             <input type="checkbox" id="setRouteWarning" class="switch" role="switch" aria-label="Warn when sites see different IPs">
           </label>
+
+          <div class="setting-subgroup" id="countryRulesSubgroup" data-search="country rules allowlist blocklist danger countries alert filter iso">
+            <div class="country-rule-header-row">
+              <span class="setting-copy">
+                <span class="subgroup-label" id="countryRuleModeLabel">Country rules</span>
+                <span class="subgroup-description">Trigger an urgent alert and red toolbar ring if your IP connects through a blocked country or leaves your allowed list.</span>
+              </span>
+              <select id="setCountryRuleMode" class="select-control" aria-labelledby="countryRuleModeLabel">
+                <option value="off">Off</option>
+                <option value="allow">Allowlist only</option>
+                <option value="block">Blocklist (Danger countries)</option>
+              </select>
+            </div>
+
+            <div class="country-rule-controls" id="countryRuleControls">
+              <div class="country-input-row">
+                <input type="text" id="countryRuleInput" class="text-input" placeholder="Enter 2-letter ISO codes (e.g. DE, NL, US or IR)" aria-label="Add country codes" autocomplete="off" spellcheck="false">
+                <button type="button" id="countryRuleAddBtn" class="btn btn-secondary">Add</button>
+              </div>
+              <p id="countryRuleHint" class="country-rule-hint" role="status" aria-live="polite"></p>
+              <div id="countryRuleChips" class="country-chips" aria-label="Configured country rules"></div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================
@@ -254,6 +277,14 @@
             </div>
           </fieldset>
 
+          <label class="setting-row" data-search="toolbar ring alert frame leakhalo border flag security status">
+            <span class="setting-copy">
+              <span class="setting-title">LeakHalo toolbar ring</span>
+              <span class="setting-description">Show a crisp amber or red border around the toolbar country flag when an active check warns or a leak/country rule triggers. Applies in Country Flag mode only.</span>
+            </span>
+            <input type="checkbox" id="setToolbarRing" class="switch" role="switch" aria-label="LeakHalo toolbar ring">
+          </label>
+
           <div class="setting-row select-row theme-row" data-search="theme settings page light dark system appearance">
             <span class="setting-copy">
               <span class="setting-title" id="themeLabel">Settings page theme</span>
@@ -299,6 +330,22 @@
             </span>
             <input type="checkbox" id="setShowTimeZone" class="switch" role="switch" aria-label="Time zone consistency check">
           </label>
+
+          <label class="setting-row" data-search="browser language consistency locale country mismatch check">
+            <span class="setting-copy">
+              <span class="setting-title">Browser language consistency check</span>
+              <span class="setting-description">Compare your browser UI language against the primary language of your IP country locally with zero extra network requests.</span>
+            </span>
+            <input type="checkbox" id="setShowLanguageCheck" class="switch" role="switch" aria-label="Browser language consistency check">
+          </label>
+
+          <label class="setting-row" data-search="connection stability timer duration uptime stable session">
+            <span class="setting-copy">
+              <span class="setting-title">Connection stability timer</span>
+              <span class="setting-description">Display how long your current IP and country have stayed unchanged during this browser session.</span>
+            </span>
+            <input type="checkbox" id="setShowStabilityTimer" class="switch" role="switch" aria-label="Connection stability timer">
+          </label>
         </section>
 
         <!-- ================================================================
@@ -309,6 +356,14 @@
             <h2 class="section-title" id="aboutHeading"><span class="section-number" aria-hidden="true">04</span> Data &amp; About</h2>
             <p class="section-description">Manage stored cache, export settings, and review extension details.</p>
           </div>
+
+          <label class="setting-row" data-search="session history ram memory ip country transitions drawer log">
+            <span class="setting-copy">
+              <span class="setting-title">Current-session IP history (RAM only)</span>
+              <span class="setting-description">Keep up to 10 IP and country transitions in session memory for the popup drawer. Never written to disk; turning off clears it immediately.</span>
+            </span>
+            <input type="checkbox" id="setSessionHistory" class="switch" role="switch" aria-label="Current-session IP history">
+          </label>
 
           <div class="setting-row" data-search="stored network route cache clear purge ip">
             <span class="setting-copy">

@@ -9,6 +9,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const routeAlert = document.getElementById('routeAlert');
   const routeAlertRows = document.getElementById('routeAlertRows');
   const lastUpdatedTime = document.getElementById('lastUpdatedTime');
+  const latencyPill = document.getElementById('latencyPill');
+  const stabilityPill = document.getElementById('stabilityPill');
+  const countryRuleAlert = document.getElementById('countryRuleAlert');
+  const countryRuleAlertTitle = document.getElementById('countryRuleAlertTitle');
+  const countryRuleAlertBody = document.getElementById('countryRuleAlertBody');
+  const countryRuleSettingsBtn = document.getElementById('countryRuleSettingsBtn');
 
   const v4Country = document.getElementById('v4Country');
   const v4TypeTag = document.getElementById('v4TypeTag');
@@ -26,6 +32,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const v4InactivePill = document.getElementById('v4InactivePill');
   const v6PillMsg = document.getElementById('v6PillMsg');
   const v4Tz = document.getElementById('v4Tz');
+  const v4LangRow = document.getElementById('v4LangRow');
+  const v4Lang = document.getElementById('v4Lang');
 
   const v6ActiveCard = document.getElementById('v6ActiveCard');
   const v6InactivePill = document.getElementById('v6InactivePill');
@@ -42,6 +50,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const v6IspRow = document.getElementById('v6IspRow');
   const v6TzRow = document.getElementById('v6TzRow');
   const v6Tz = document.getElementById('v6Tz');
+  const v6LangRow = document.getElementById('v6LangRow');
+  const v6Lang = document.getElementById('v6Lang');
   const copyAnnouncer = document.getElementById('copyAnnouncer');
 
   const securityBar = document.getElementById('securityBar');
@@ -51,6 +61,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const webrtcItem = document.getElementById('webrtcItem');
   const webrtcDot = document.getElementById('webrtcDot');
   const webrtcStatus = document.getElementById('webrtcStatus');
+
+  const historyDrawer = document.getElementById('historyDrawer');
+  const historyTitle = document.getElementById('historyTitle');
+  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  const historyList = document.getElementById('historyList');
 
   const reviewNudge = document.getElementById('reviewNudge');
   const reviewActionBtn = document.getElementById('reviewActionBtn');
@@ -77,11 +92,13 @@ document.addEventListener('DOMContentLoaded', () => {
   let hasRenderedOnce = false;
   let lastRenderedFingerprint = '';
   let lastAuditSignature = '';
-  let lastLeakResult = null;
-  // Settings of the current render: screenshot mode and the optional time-zone row.
+  let lastAuditDetails = null;
+  let lastAuditArgs = null;
+  // Settings of the current render: screenshot mode and optional diagnostic rows.
   let maskIps = false;
   let pendingMaskIp = null;
   let showTimeZone = false;
+  let showLanguageCheck = false;
 
   // Screenshot mode keeps the network part and hides the rest: 185.220.•••.•••, 2001:db8:•••.
   function shownIp(ip) {
@@ -95,16 +112,23 @@ document.addEventListener('DOMContentLoaded', () => {
   const WEBRTC_STATES = {
     DISABLED: 'disabled',
     PROTECTED: 'protected',
+    EXTERNAL_PROTECTED: 'external_protected',
     PROBING: 'probing',
     CLEAN: 'clean',
+    DIFFERENT_ROUTE: 'different_route',
+    LAN_VISIBLE: 'lan_visible',
     LEAK: 'leak',
-    UNKNOWN: 'unknown'
+    STUN_BLOCKED: 'stun_blocked',
+    TIMED_OUT: 'timed_out',
+    OFFLINE: 'offline',
+    WAITING_IP: 'waiting_ip'
   };
 
   const SHIELD_STATES = {
     ON: 'on',
     OFF: 'off',
-    ERROR: 'error'
+    ERROR: 'error',
+    EXTERNAL: 'external'
   };
 
   const runtimeState = {
@@ -116,17 +140,41 @@ document.addEventListener('DOMContentLoaded', () => {
     webrtc: {
       disabled: { dotClass: '', statusClass: '', text: '', title: '', visible: false },
       protected: { dotClass: 'sec-dot green', statusClass: 'sec-status clean', text: 'Policy Active', title: 'Chromium confirms this extension controls the selected WebRTC IP handling policy.', visible: true },
+      external_protected: { dotClass: 'sec-dot green', statusClass: 'sec-status clean', text: 'Protected (External)', title: 'Another extension enforces strict WebRTC leak protection (disable_non_proxied_udp).', visible: true },
       probing: { dotClass: 'sec-dot checking', statusClass: 'sec-status', text: 'Probing...', title: 'Probing network for direct WebRTC STUN leaks...', visible: true },
       clean: { dotClass: 'sec-dot green', statusClass: 'sec-status clean', text: 'No Leak Seen', title: 'No different public ICE candidate was observed in this limited popup check.', visible: true },
+      different_route: { dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'Different Route', title: 'WebRTC used another exit IP on the same provider and country.', visible: true },
+      lan_visible: { dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'LAN IP Visible', title: 'Local network (LAN) IP address was exposed to WebRTC. Enable Armor to hide it.', visible: true },
       leak: { dotClass: 'sec-dot red', statusClass: 'sec-status danger', text: 'Leak Detected', title: 'WebRTC Leak Detected! Real IP unmasked. Click Armor to enable protection.', visible: true },
-      unknown: { dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'Unknown', title: 'WebRTC: Unable to verify network candidates.', visible: true }
+      stun_blocked: { dotClass: 'sec-dot slate', statusClass: 'sec-status neutral', text: 'No Public IP (STUN Blocked)', title: 'STUN/UDP returned no public IP (likely blocked by VPN/proxy). Turn on Armor for full certainty.', visible: true },
+      timed_out: { dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'Probe Timed Out', title: 'WebRTC STUN probe timed out. Click to retry immediately.', visible: true },
+      offline: { dotClass: 'sec-dot slate', statusClass: 'sec-status neutral', text: 'Offline', title: 'WebRTC check unavailable while offline.', visible: true },
+      waiting_ip: { dotClass: 'sec-dot slate', statusClass: 'sec-status neutral', text: 'Waiting for IP', title: 'Waiting for a verified public IP before running WebRTC check.', visible: true }
     },
     shield: {
       on: { btnOff: false, dotClass: 'sec-dot green', statusClass: 'sec-status clean', text: 'ON', btnTitle: 'WebRTC Armor is active. Click to disable.', pillTitle: 'WebRTC Armor is active. Click to disable.' },
       off: { btnOff: true, dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'OFF', btnTitle: 'Anti-Leak Armor: OFF (Protection Disabled). Click to activate.', pillTitle: 'Anti-Leak Armor is OFF. Click to activate protection.' },
-      error: { btnOff: true, dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'UNAVAILABLE', btnTitle: 'WebRTC policy controlled by another extension or browser policy. Click to turn off Armor.', pillTitle: 'WebRTC policy controlled by another extension or browser policy. Click to turn off Armor.' }
+      error: { btnOff: true, dotClass: 'sec-dot amber', statusClass: 'sec-status warn', text: 'UNAVAILABLE', btnTitle: 'WebRTC policy controlled by another extension or browser policy. Click to turn off Armor.', pillTitle: 'WebRTC policy controlled by another extension or browser policy. Click to turn off Armor.' },
+      external: { btnOff: false, dotClass: 'sec-dot green', statusClass: 'sec-status clean', text: 'EXTERNAL', btnTitle: 'Strict WebRTC protection is actively enforced by another extension.', pillTitle: 'Strict WebRTC protection is actively enforced by another extension.' }
     }
   };
+
+  function syncWebRtcInteractive() {
+    if (!webrtcItem) return;
+    const clickable = runtimeState.webrtc === WEBRTC_STATES.TIMED_OUT ||
+      (runtimeState.shield !== SHIELD_STATES.ON && runtimeState.shield !== SHIELD_STATES.EXTERNAL) ||
+      runtimeState.webrtc === WEBRTC_STATES.LEAK ||
+      runtimeState.webrtc === WEBRTC_STATES.DIFFERENT_ROUTE ||
+      runtimeState.webrtc === WEBRTC_STATES.LAN_VISIBLE;
+    webrtcItem.classList.toggle('is-clickable', clickable);
+    if (clickable) {
+      webrtcItem.setAttribute('role', 'button');
+      webrtcItem.setAttribute('tabindex', '0');
+    } else {
+      webrtcItem.removeAttribute('role');
+      webrtcItem.removeAttribute('tabindex');
+    }
+  }
 
   function setShieldState(state) {
     runtimeState.shield = STATUS_CONFIG.shield[state] ? state : SHIELD_STATES.OFF;
@@ -144,32 +192,14 @@ document.addEventListener('DOMContentLoaded', () => {
       shieldStatusText.innerText = cfg.text;
       if (shieldStatusPill) shieldStatusPill.title = cfg.pillTitle;
     }
-    if (webrtcItem) {
-      const clickable = runtimeState.shield !== SHIELD_STATES.ON || runtimeState.webrtc === WEBRTC_STATES.LEAK;
-      webrtcItem.classList.toggle('is-clickable', clickable);
-      if (clickable) {
-        webrtcItem.setAttribute('role', 'button');
-        webrtcItem.setAttribute('tabindex', '0');
-      } else {
-        webrtcItem.removeAttribute('role');
-        webrtcItem.removeAttribute('tabindex');
-      }
-    }
+    syncWebRtcInteractive();
   }
 
   function setWebRTCState(state, extra = {}) {
-    runtimeState.webrtc = STATUS_CONFIG.webrtc[state] ? state : WEBRTC_STATES.UNKNOWN;
+    runtimeState.webrtc = STATUS_CONFIG.webrtc[state] ? state : WEBRTC_STATES.WAITING_IP;
     if (!webrtcDot || !webrtcStatus || !webrtcItem) return;
 
-    const clickable = runtimeState.shield !== SHIELD_STATES.ON || runtimeState.webrtc === WEBRTC_STATES.LEAK;
-    webrtcItem.classList.toggle('is-clickable', clickable);
-    if (clickable) {
-      webrtcItem.setAttribute('role', 'button');
-      webrtcItem.setAttribute('tabindex', '0');
-    } else {
-      webrtcItem.removeAttribute('role');
-      webrtcItem.removeAttribute('tabindex');
-    }
+    syncWebRtcInteractive();
 
     const cfg = STATUS_CONFIG.webrtc[runtimeState.webrtc];
     const divider = document.querySelector('.sec-divider');
@@ -191,6 +221,13 @@ document.addEventListener('DOMContentLoaded', () => {
         ? 'Balanced mode lets WebRTC use your default network. Choose Strict in Settings.'
         : 'Click Armor to enable protection.';
       webrtcItem.title = `WebRTC Leak Detected!\nReal IP: ${leakedIps}\n(VPN Exit IP: ${exitIp})\n${advice}`;
+    } else if (runtimeState.webrtc === WEBRTC_STATES.DIFFERENT_ROUTE) {
+      const routeIps = extra.routeIPs?.join(', ') || '';
+      const exitIp = extra.exitIp || 'N/A';
+      webrtcItem.title = `WebRTC used a different exit on the same provider/country.\nWebRTC IP: ${routeIps}\n(Active Exit IP: ${exitIp})`;
+    } else if (runtimeState.webrtc === WEBRTC_STATES.LAN_VISIBLE) {
+      const lanIps = extra.lanIPs?.join(', ') || '';
+      webrtcItem.title = `Local network IP exposed via WebRTC: ${lanIps}\nTurn on Armor to hide private LAN addresses.`;
     } else {
       webrtcItem.title = cfg.title;
     }
@@ -229,11 +266,27 @@ document.addEventListener('DOMContentLoaded', () => {
   if (shieldToggleBtn) shieldToggleBtn.addEventListener('click', toggleShield);
   if (shieldStatusPill) shieldStatusPill.addEventListener('click', toggleShield);
 
+  function openExtensionSettings() {
+    if (chrome.runtime.openOptionsPage) {
+      chrome.runtime.openOptionsPage();
+    } else {
+      chrome.tabs.create({ url: chrome.runtime.getURL('options/options.html') });
+    }
+  }
+
   if (webrtcItem) {
     const onWebRtcAction = () => {
+      if (runtimeState.webrtc === WEBRTC_STATES.TIMED_OUT && lastAuditArgs) {
+        const a = lastAuditArgs;
+        runSecurityAudit(a.v4Info, a.v6Info, a.settings, a.shieldEffective, a.options, true);
+        return;
+      }
       if (runtimeState.shield === SHIELD_STATES.OFF) {
         toggleShield();
-      } else if (runtimeState.shield === SHIELD_STATES.ERROR || runtimeState.webrtc === WEBRTC_STATES.LEAK) {
+      } else if (runtimeState.shield === SHIELD_STATES.ERROR ||
+        runtimeState.webrtc === WEBRTC_STATES.LEAK ||
+        runtimeState.webrtc === WEBRTC_STATES.DIFFERENT_ROUTE ||
+        runtimeState.webrtc === WEBRTC_STATES.LAN_VISIBLE) {
         chrome.runtime.openOptionsPage?.();
       }
     };
@@ -243,6 +296,24 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         onWebRtcAction();
       }
+    });
+  }
+
+  if (countryRuleSettingsBtn) {
+    countryRuleSettingsBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      openExtensionSettings();
+    });
+  }
+
+  if (clearHistoryBtn) {
+    clearHistoryBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      chrome.runtime.sendMessage({ type: 'CLEAR_SESSION_HISTORY' }, () => {
+        void chrome.runtime.lastError;
+        loadData(true);
+      });
     });
   }
 
@@ -282,11 +353,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (settingsToggleBtn) {
     settingsToggleBtn.addEventListener('click', (e) => {
       e.preventDefault();
-      if (chrome.runtime.openOptionsPage) {
-        chrome.runtime.openOptionsPage();
-      } else {
-        chrome.tabs.create({ url: chrome.runtime.getURL('options/options.html') });
-      }
+      openExtensionSettings();
     });
   }
 
@@ -481,6 +548,169 @@ document.addEventListener('DOMContentLoaded', () => {
     row.style.display = 'flex';
   }
 
+  // Compact zero-dependency ISO country -> primary browser UI languages (Item 9).
+  const COUNTRY_LANGUAGES = {
+    US: ['en'], GB: ['en'], CA: ['en', 'fr'], AU: ['en'], NZ: ['en'], IE: ['en', 'ga'], SG: ['en', 'zh', 'ms', 'ta'],
+    DE: ['de'], AT: ['de'], CH: ['de', 'fr', 'it', 'rm'], LI: ['de'], LU: ['fr', 'de', 'lb'],
+    FR: ['fr'], BE: ['nl', 'fr', 'de'], MC: ['fr'],
+    NL: ['nl'],
+    ES: ['es'], MX: ['es'], AR: ['es'], CO: ['es'], CL: ['es'], PE: ['es'], VE: ['es'], EC: ['es'], UY: ['es'], CR: ['es'], PA: ['es'],
+    PT: ['pt'], BR: ['pt'],
+    IT: ['it'], SM: ['it'],
+    TR: ['tr'],
+    IR: ['fa'], AF: ['fa', 'ps'], TJ: ['tg', 'fa'],
+    RU: ['ru'], BY: ['be', 'ru'], KZ: ['kk', 'ru'],
+    UA: ['uk', 'ru'],
+    PL: ['pl'], CZ: ['cs'], SK: ['sk'], HU: ['hu'], RO: ['ro'], BG: ['bg'], HR: ['hr'], RS: ['sr'], SI: ['sl'], GR: ['el'], CY: ['el', 'tr'],
+    SE: ['sv'], NO: ['no', 'nb', 'nn'], FI: ['fi', 'sv'], DK: ['da'], IS: ['is'], EE: ['et'], LV: ['lv'], LT: ['lt'],
+    JP: ['ja'], KR: ['ko'], CN: ['zh'], TW: ['zh'], HK: ['zh', 'en'], MO: ['zh', 'pt'],
+    VN: ['vi'], TH: ['th'], ID: ['id'], MY: ['ms', 'en'], PH: ['tl', 'fil', 'en'],
+    IN: ['hi', 'en'], PK: ['ur', 'en'], BD: ['bn'],
+    IL: ['he', 'iw', 'ar'], PS: ['ar'],
+    SA: ['ar'], AE: ['ar'], EG: ['ar'], QA: ['ar'], KW: ['ar'], BH: ['ar'], OM: ['ar'], JO: ['ar'], LB: ['ar'], IQ: ['ar'], MA: ['ar', 'fr'], TN: ['ar', 'fr'], DZ: ['ar', 'fr'],
+    ZA: ['en', 'af', 'zu'], NG: ['en'], KE: ['en', 'sw'],
+    AZ: ['az'], AM: ['hy'], GE: ['ka'], UZ: ['uz']
+  };
+
+  function getBrowserLangCode() {
+    const raw = chrome.i18n?.getUILanguage?.() || navigator.language || '';
+    return String(raw).split(/[-_]/)[0].trim().toLowerCase();
+  }
+
+  function renderLanguageCheck(countryCode, row, valueEl) {
+    if (!row || !valueEl) return;
+    const code = realCountryCode(countryCode);
+    const expected = code ? COUNTRY_LANGUAGES[code] : null;
+    const browserLang = getBrowserLangCode();
+    if (!expected || !browserLang) {
+      row.style.display = 'none';
+      return;
+    }
+    const match = expected.includes(browserLang);
+    valueEl.innerText = match ? `Match (${browserLang})` : `Mismatch (${browserLang} vs ${code}: ${expected.join('/')})`;
+    valueEl.title = match
+      ? 'Your browser UI language matches a primary language of this IP country.'
+      : 'Your browser language differs from the primary language of this IP country. Websites can compare the two.';
+    valueEl.classList.toggle('tz-match', match);
+    valueEl.classList.toggle('tz-mismatch', !match);
+    row.style.display = 'flex';
+  }
+
+  function renderCountryRuleAlert(v4, v6, settings, isOffline, probeError, isStale) {
+    if (!countryRuleAlert || !countryRuleAlertBody || !countryRuleAlertTitle) return;
+    const mode = settings?.countryRuleMode === 'allow' || settings?.countryRuleMode === 'block' ? settings.countryRuleMode : 'off';
+    const rawList = Array.isArray(settings?.countryRuleList) ? settings.countryRuleList : [];
+    const list = new Set(rawList.map(realCountryCode).filter(Boolean));
+    if (mode === 'off' || !list.size || isOffline || probeError || isStale) {
+      countryRuleAlert.style.display = 'none';
+      return;
+    }
+    const offending = [];
+    const seen = new Set();
+    for (const info of [v4, v6]) {
+      if (!info?.ip || info.pending === true) continue;
+      const code = realCountryCode(info.countryCode);
+      if (!code || seen.has(code)) continue;
+      const bad = mode === 'allow' ? !list.has(code) : list.has(code);
+      if (bad) {
+        seen.add(code);
+        offending.push({ code, name: getFullCountryName(code, info.country) });
+      }
+    }
+    if (!offending.length) {
+      countryRuleAlert.style.display = 'none';
+      return;
+    }
+    const desc = offending.map(o => `${o.code} (${o.name})`).join(', ');
+    countryRuleAlertTitle.textContent = mode === 'block' ? 'Blocked country detected' : 'Outside allowed countries';
+    countryRuleAlertBody.textContent = mode === 'block'
+      ? `Country rule triggered: ${desc} is on your blocklist.`
+      : `Country rule triggered: ${desc} is not in your allowed countries.`;
+    countryRuleAlert.style.display = 'flex';
+  }
+
+  function formatLocalTime(ts) {
+    try {
+      return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(ts);
+    } catch (e) {
+      return new Date(ts).toISOString().slice(11, 19);
+    }
+  }
+
+  function renderSessionHistory(history, settings) {
+    if (!historyDrawer || !historyTitle || !historyList) return;
+    if (settings?.enableSessionHistory === false) {
+      historyDrawer.style.display = 'none';
+      return;
+    }
+    historyDrawer.style.display = '';
+    const list = Array.isArray(history) ? history : [];
+    historyTitle.textContent = `Session history (${list.length})`;
+    if (clearHistoryBtn) clearHistoryBtn.style.display = list.length ? '' : 'none';
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.textContent = 'No changes in this browser session yet.';
+      historyList.replaceChildren(empty);
+      return;
+    }
+    const rows = list.map((entry) => {
+      const row = document.createElement('div');
+      row.className = 'history-row';
+      const code = document.createElement('span');
+      code.className = 'history-code';
+      code.textContent = realCountryCode(entry.countryCode) || '--';
+      if (entry.country) code.title = entry.country;
+      const ipEl = document.createElement('span');
+      ipEl.className = 'history-ip';
+      ipEl.textContent = shownIp(entry.ip || '');
+      ipEl.title = shownIp(entry.ip || '');
+      const fam = document.createElement('span');
+      fam.className = entry.family === 'v6' ? 'history-family v6' : 'history-family';
+      fam.textContent = entry.family === 'v6' ? 'IPv6' : 'IPv4';
+      const time = document.createElement('span');
+      time.className = 'history-time';
+      time.textContent = typeof entry.ts === 'number' ? formatLocalTime(entry.ts) : '--:--:--';
+      row.append(code, ipEl, fam, time);
+      return row;
+    });
+    historyList.replaceChildren(...rows);
+  }
+
+  function renderLatencyPill(latencyMs, visible) {
+    if (!latencyPill) return;
+    if (!visible || typeof latencyMs !== 'number' || !Number.isFinite(latencyMs) || latencyMs <= 0) {
+      latencyPill.style.display = 'none';
+      return;
+    }
+    const ms = Math.round(latencyMs);
+    const tier = ms < 120 ? 'fast' : (ms <= 350 ? 'medium' : 'slow');
+    latencyPill.className = `subbar-pill latency-pill ${tier}`;
+    latencyPill.textContent = `${ms} ms`;
+    latencyPill.title = 'Measured round-trip time of the latest IP check (zero extra requests).';
+    latencyPill.style.display = 'inline-block';
+  }
+
+  function formatStabilityDuration(sinceMs, now = Date.now()) {
+    const mins = Math.floor(Math.max(0, now - sinceMs) / 60_000);
+    if (mins < 1) return 'Stable <1m';
+    if (mins < 60) return `Stable ${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem ? `Stable ${hours}h ${rem}m` : `Stable ${hours}h`;
+  }
+
+  function renderStabilityPill(sinceMs, visible) {
+    if (!stabilityPill) return;
+    if (!visible || typeof sinceMs !== 'number' || !(sinceMs > 0)) {
+      stabilityPill.style.display = 'none';
+      return;
+    }
+    stabilityPill.textContent = formatStabilityDuration(sinceMs);
+    stabilityPill.title = 'Time since your current IP and country last changed in this browser session.';
+    stabilityPill.style.display = 'inline-block';
+  }
+
   const MAP_TITLE = 'Open approximate location in OpenStreetMap';
   // A map link only for real coordinates (0,0 is what some services send for "unknown").
   function setMapLink(link, lat, lon) {
@@ -569,6 +799,7 @@ document.addEventListener('DOMContentLoaded', () => {
       v4CityRegion.title = v4CityRegion.innerText;
       v4IspRow.style.display = 'none';
       v4TzRow.style.display = 'none';
+      if (v4LangRow) v4LangRow.style.display = 'none';
       setMapLink(v4MapBtn, null, null);
       if (v4TypeTag) {
         v4TypeTag.className = 'type-tag offline';
@@ -584,6 +815,8 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPlace(v4Els, data, probeError, unverified);
     if (showTimeZone) renderTimeZone(data.timezone, v4TzRow, v4Tz);
     else v4TzRow.style.display = 'none';
+    if (showLanguageCheck && !data.pending) renderLanguageCheck(data.countryCode, v4LangRow, v4Lang);
+    else if (v4LangRow) v4LangRow.style.display = 'none';
   }
 
   function renderIPv6(data, isOffline = false, checking = false, probeError = false, v4 = null) {
@@ -593,6 +826,7 @@ document.addEventListener('DOMContentLoaded', () => {
       v6PillMsg.innerText = isOffline ? 'Offline' : probeError ? 'Unavailable' : checking ? 'Checking…' : 'Not detected on current network';
       v6InactivePill.title = isOffline ? 'No network connection' : probeError ? 'Unable to verify IPv6' : checking ? 'Checking for IPv6' : 'No IPv6 address detected on this network';
       setCopyable(v6IpRow, '', 'IPv6');
+      if (v6LangRow) v6LangRow.style.display = 'none';
       return;
     }
 
@@ -606,6 +840,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const v4Offset = v4?.ip ? ipZoneOffset(v4.timezone) : null;
     if (showTimeZone && (!v4?.ip || v4Offset === null || ipZoneOffset(data.timezone) !== v4Offset)) renderTimeZone(data.timezone, v6TzRow, v6Tz);
     else v6TzRow.style.display = 'none';
+    const v4Code = realCountryCode(v4?.countryCode);
+    const v6Code = realCountryCode(data.countryCode);
+    if (showLanguageCheck && !data.pending && (!v4?.ip || !v4Code || v6Code !== v4Code)) renderLanguageCheck(data.countryCode, v6LangRow, v6Lang);
+    else if (v6LangRow) v6LangRow.style.display = 'none';
   }
 
   // Two independent IP sources disagreeing (confirmed twice by the background) means some
@@ -706,15 +944,30 @@ document.addEventListener('DOMContentLoaded', () => {
       const activeV6 = canonicalIp(v6Data?.ip);
 
       if (!activeV4 && !activeV6) {
-        return resolve({ leaked: false, verified: false, leakedIPs: [], allIPs: [] });
+        return resolve({ leaked: false, verified: false, leakedIPs: [], allIPs: [], lanIPs: [], lanVisible: false, timedOut: false });
       }
 
+      const isLanAddress = (ip) => {
+        if (!ip || ip.endsWith('.local') || ip.endsWith('.arpa')) return false;
+        const v4Parts = ip.split('.');
+        if (v4Parts.length === 4) {
+          if (!v4Parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255 && p === String(Number(p)))) return false;
+          const [a, b] = v4Parts.map(Number);
+          return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+        }
+        if (ip.includes(':') && /^[0-9a-f:]+$/.test(ip)) {
+          return /^f[cd][0-9a-f]{2}:/.test(ip);
+        }
+        return false;
+      };
+
       const discoveredIPs = new Set();
+      const discoveredLanIPs = new Set();
       let finished = false;
       let pc = null;
       let timer = null;
 
-      function done() {
+      function done(isTimedOut = false) {
         if (finished) return;
         finished = true;
         if (timer) clearTimeout(timer);
@@ -723,6 +976,7 @@ document.addEventListener('DOMContentLoaded', () => {
           try { pc.close(); } catch (e) {}
         }
         const candidateList = Array.from(discoveredIPs);
+        const lanList = Array.from(discoveredLanIPs);
         const hasVerifiedExit = Boolean(activeV4 || activeV6);
         const leaked = hasVerifiedExit ? candidateList.filter(ip => {
           if (ip.includes(':')) return !activeV6 || ip !== activeV6;
@@ -732,21 +986,26 @@ document.addEventListener('DOMContentLoaded', () => {
           leaked: leaked.length > 0,
           verified: candidateList.length > 0,
           leakedIPs: leaked,
-          allIPs: candidateList
+          allIPs: candidateList,
+          lanIPs: lanList,
+          lanVisible: lanList.length > 0,
+          timedOut: isTimedOut === true && candidateList.length === 0
         });
       }
 
       const addCandidate = (raw) => {
         const ip = canonicalIp(raw);
-        if (ip && !isPrivateOrBogonIP(ip)) discoveredIPs.add(ip);
+        if (!ip) return;
+        if (!isPrivateOrBogonIP(ip)) discoveredIPs.add(ip);
+        else if (isLanAddress(ip)) discoveredLanIPs.add(ip);
       };
 
-      // One deadline for slow links; usually gathering completes much sooner and ends the check.
-      timer = setTimeout(done, 2000);
+      // 3800ms deadline for slow links; resolves immediately when ICE gathering completes early.
+      timer = setTimeout(() => done(true), 3800);
 
       try {
         const RTCPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
-        if (!RTCPC) return done();
+        if (!RTCPC) return done(false);
 
         pc = new RTCPC({
           iceServers: [
@@ -759,13 +1018,13 @@ document.addEventListener('DOMContentLoaded', () => {
         pc.createDataChannel('leakProbe');
         pc.createOffer().then(offer => {
           if (!finished && pc) {
-            pc.setLocalDescription(offer).catch(done);
+            pc.setLocalDescription(offer).catch(() => done(false));
           }
-        }).catch(done);
+        }).catch(() => done(false));
 
         pc.onicecandidate = (event) => {
           if (finished) return;
-          if (!event || !event.candidate) return done(); // gathering finished
+          if (!event || !event.candidate) return done(false); // gathering finished
           const candidate = event.candidate;
           addCandidate(candidate.address || candidate.ip);
           const rawCandidate = (candidate.candidate || '').trim();
@@ -775,35 +1034,145 @@ document.addEventListener('DOMContentLoaded', () => {
           if (raddrMatch) addCandidate(raddrMatch[1]);
         };
         pc.onicegatheringstatechange = () => {
-          if (pc?.iceGatheringState === 'complete') done();
+          if (pc?.iceGatheringState === 'complete') done(false);
         };
       } catch (err) {
-        done();
+        done(false);
       }
     });
   }
 
-  function runSecurityAudit(v4Info, v6Info, settings, shieldEffective, unverified = false, force = false) {
+  function normalizeAsnToken(rawAsn, rawIsp) {
+    const a = String(rawAsn || '').trim().toUpperCase();
+    if (/^AS\d+$/.test(a)) return a;
+    if (/^\d+$/.test(a)) return `AS${a}`;
+    const m = String(rawIsp || '').match(/\bAS(\d+)\b/i);
+    return m ? `AS${m[1]}` : '';
+  }
+
+  function normalizeIspToken(rawIsp) {
+    const s = String(rawIsp || '').trim();
+    if (!s || /^n\/?a$/i.test(s)) return '';
+    return s
+      .replace(/\bAS\d+\b/gi, '')
+      .replace(/[.,\-_/()]/g, ' ')
+      .replace(/\b(inc|llc|ltd|gmbh|corp|corporation|limited|co|ag|sa|ab|bv|srl)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function resolveCandidateGeo(ip) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'RESOLVE_IP_GEO', ip }, (res) => {
+          void chrome.runtime.lastError;
+          resolve(res?.status === 'ok' && res.geo ? res.geo : null);
+        });
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function classifyWebRtcCandidates(leakedIPs, v4Info, v6Info) {
+    const geos = await Promise.all(leakedIPs.map(resolveCandidateGeo));
+    const realLeaks = [];
+    const differentRoutes = [];
+    for (let i = 0; i < leakedIPs.length; i++) {
+      const ip = leakedIPs[i];
+      const geo = geos[i];
+      const exitInfo = ip.includes(':') ? v6Info : v4Info;
+      const candCountry = realCountryCode(geo?.countryCode);
+      const exitCountry = realCountryCode(exitInfo?.countryCode);
+      const candAsn = normalizeAsnToken(geo?.asn, geo?.isp);
+      const exitAsn = normalizeAsnToken(exitInfo?.asn, exitInfo?.isp);
+      const candIsp = normalizeIspToken(geo?.isp);
+      const exitIsp = normalizeIspToken(exitInfo?.isp);
+      const ispSubMatch = Math.min(candIsp.length, exitIsp.length) >= 4 &&
+        (candIsp.includes(exitIsp) || exitIsp.includes(candIsp));
+      const sameNet = (candAsn && exitAsn && candAsn === exitAsn) ||
+        (candIsp && exitIsp && (candIsp === exitIsp || ispSubMatch));
+      if (candCountry && exitCountry && candCountry === exitCountry && sameNet) {
+        differentRoutes.push({ ip, geo });
+      } else {
+        // Conservative safety: failed/unmatched GeoIP is always flagged as a real leak.
+        realLeaks.push({ ip, geo });
+      }
+    }
+    return { realLeaks, differentRoutes };
+  }
+
+  function exitIpKey(v4Info, v6Info) {
+    return [canonicalIp(v4Info?.ip), canonicalIp(v6Info?.ip)].filter(Boolean).join('|');
+  }
+
+  function exitGeoKey(v4Info, v6Info) {
+    const part = (info) => info
+      ? `${realCountryCode(info.countryCode)}|${normalizeAsnToken(info.asn, info.isp)}|${normalizeIspToken(info.isp)}`
+      : '';
+    return `${part(v4Info)}~${part(v6Info)}`;
+  }
+
+  function reportWebRtcAuditResult(exitIp, status, flags = {}) {
+    try {
+      chrome.runtime.sendMessage({
+        type: 'WEBRTC_AUDIT_RESULT',
+        exitIp,
+        status,
+        hasPublicLeak: flags.hasPublicLeak === true,
+        hasLanVisible: flags.hasLanVisible === true,
+        hasDifferentRoute: flags.hasDifferentRoute === true
+      }, () => { void chrome.runtime.lastError; });
+    } catch (e) {}
+  }
+
+  function renderCachedAuditTooltip(v4Info, v6Info, isArmorOn, balanced) {
+    if (!lastAuditDetails) return;
+    const exitStr = [v4Info?.ip, v6Info?.ip].filter(Boolean).map(shownIp).join(' / ');
+    if (runtimeState.webrtc === WEBRTC_STATES.LEAK && lastAuditDetails.leakedIPs?.length) {
+      setWebRTCState('leak', {
+        leakedIPs: lastAuditDetails.leakedIPs.map(shownIp),
+        exitIp: exitStr,
+        balanced: isArmorOn && balanced
+      });
+    } else if (runtimeState.webrtc === WEBRTC_STATES.DIFFERENT_ROUTE && lastAuditDetails.routeIPs?.length) {
+      setWebRTCState('different_route', {
+        routeIPs: lastAuditDetails.routeIPs.map(shownIp),
+        exitIp: exitStr
+      });
+    } else if (runtimeState.webrtc === WEBRTC_STATES.LAN_VISIBLE && lastAuditDetails.lanIPs?.length) {
+      setWebRTCState('lan_visible', {
+        lanIPs: lastAuditDetails.lanIPs.map(shownIp),
+        exitIp: exitStr
+      });
+    }
+  }
+
+  function runSecurityAudit(v4Info, v6Info, settings, shieldEffective, options = {}, force = false) {
     if (!securityBar) return;
+    const { isOffline = false, waitingIp = false, webRtcPolicyState = null } = options || {};
+    lastAuditArgs = { v4Info, v6Info, settings, shieldEffective, options };
+
     const isArmorOn = !settings || settings.enableAntiLeakShield !== false;
     document.documentElement.dataset.leakhaloShield = isArmorOn ? 'enabled' : 'disabled';
     const enableWebRtc = !settings || settings.enableWebRtcScan !== false;
     const balanced = settings?.antiLeakPolicy === 'default_public_interface_only';
-    // Re-checked only when something that affects WebRTC changed (not for a finished location
-    // lookup or an appearance setting), so a running check is not cut short.
-    const signature = [canonicalIp(v4Info?.ip), canonicalIp(v6Info?.ip), enableWebRtc, isArmorOn, balanced, shieldEffective === true, unverified].join('|');
+    const externalProtected = webRtcPolicyState?.levelOfControl === 'controlled_by_other_extensions' &&
+      webRtcPolicyState?.value === 'disable_non_proxied_udp';
+    const exitKey = exitIpKey(v4Info, v6Info);
+    const hasExit = Boolean(exitKey);
+    const geoKey = exitGeoKey(v4Info, v6Info);
+
+    // Re-checked only when something that affects WebRTC changed (not for an appearance setting),
+    // so a running check is not cut short.
+    const signature = [exitKey, geoKey, enableWebRtc, isArmorOn, balanced, shieldEffective === true, externalProtected, isOffline, waitingIp].join('|');
     if (!force && signature === lastAuditSignature) {
-      if (runtimeState.webrtc === WEBRTC_STATES.LEAK && lastLeakResult) {
-        setWebRTCState('leak', {
-          leakedIPs: lastLeakResult.leakedIPs.map(shownIp),
-          exitIp: [v4Info?.ip, v6Info?.ip].filter(Boolean).map(shownIp).join(' / '),
-          balanced: isArmorOn && balanced
-        });
-      }
+      renderCachedAuditTooltip(v4Info, v6Info, isArmorOn, balanced);
       return;
     }
     lastAuditSignature = signature;
-    lastLeakResult = null;
+    lastAuditDetails = null;
 
     const auditId = ++currentAuditId;
     if (activeProbePC) {
@@ -814,28 +1183,65 @@ document.addEventListener('DOMContentLoaded', () => {
       setWebRTCState('disabled');
       return;
     }
-
-    if (unverified) {
-      setWebRTCState('unknown');
+    if (isOffline) {
+      setWebRTCState('offline');
+      return;
+    }
+    if (waitingIp || !hasExit) {
+      setWebRTCState('waiting_ip');
+      return;
+    }
+    if (externalProtected) {
+      setWebRTCState('external_protected');
+      reportWebRtcAuditResult(exitKey, 'external_protected');
       return;
     }
     if (isArmorOn && !balanced && shieldEffective === true) {
       setWebRTCState('protected');
+      reportWebRtcAuditResult(exitKey, 'protected');
       return;
     }
     setWebRTCState('probing');
 
-    probeWebRTCLeaks(v4Info, v6Info).then((res) => {
+    probeWebRTCLeaks(v4Info, v6Info).then(async (res) => {
       if (auditId !== currentAuditId) return;
+      const exitStr = [v4Info?.ip, v6Info?.ip].filter(Boolean).map(shownIp).join(' / ');
       if (res.leaked && res.leakedIPs?.length) {
-        lastLeakResult = res;
-        setWebRTCState('leak', { leakedIPs: res.leakedIPs.map(shownIp), exitIp: [v4Info?.ip, v6Info?.ip].filter(Boolean).map(shownIp).join(' / '), balanced: isArmorOn && balanced });
-      } else if (isArmorOn && shieldEffective === true) {
+        const classified = await classifyWebRtcCandidates(res.leakedIPs, v4Info, v6Info);
+        if (auditId !== currentAuditId) return;
+        if (classified.realLeaks.length) {
+          const leakedIps = classified.realLeaks.map(item => item.ip);
+          lastAuditDetails = { leakedIPs: leakedIps };
+          setWebRTCState('leak', { leakedIPs: leakedIps.map(shownIp), exitIp: exitStr, balanced: isArmorOn && balanced });
+          reportWebRtcAuditResult(exitKey, 'leak', { hasPublicLeak: true, hasLanVisible: res.lanVisible });
+          return;
+        }
+        const routeIps = classified.differentRoutes.map(item => item.ip);
+        lastAuditDetails = { routeIPs: routeIps };
+        setWebRTCState('different_route', { routeIPs: routeIps.map(shownIp), exitIp: exitStr });
+        reportWebRtcAuditResult(exitKey, 'different_route', { hasDifferentRoute: true, hasLanVisible: res.lanVisible });
+        return;
+      }
+      if (res.lanVisible && res.lanIPs?.length) {
+        lastAuditDetails = { lanIPs: res.lanIPs };
+        setWebRTCState('lan_visible', { lanIPs: res.lanIPs.map(shownIp), exitIp: exitStr });
+        reportWebRtcAuditResult(exitKey, 'lan_visible', { hasLanVisible: true });
+        return;
+      }
+      if (res.timedOut) {
+        setWebRTCState('timed_out');
+        reportWebRtcAuditResult(exitKey, 'timed_out');
+        return;
+      }
+      if (isArmorOn && shieldEffective === true) {
         setWebRTCState('protected');
+        reportWebRtcAuditResult(exitKey, 'protected');
       } else if (res.verified) {
         setWebRTCState('clean');
+        reportWebRtcAuditResult(exitKey, 'clean');
       } else {
-        setWebRTCState('unknown');
+        setWebRTCState('stun_blocked');
+        reportWebRtcAuditResult(exitKey, 'stun_blocked');
       }
     });
   }
@@ -862,12 +1268,17 @@ document.addEventListener('DOMContentLoaded', () => {
   function computeFingerprint(res) {
     const v4 = res.latestV4Info ? `${normalizeVal(res.latestV4Info.ip)}|${normalizeVal(res.latestV4Info.country)}|${res.latestV4Info.pending === true}|${normalizeVal(res.latestV4Info.countryCode).toUpperCase()}|${normalizeVal(res.latestV4Info.city)}|${normalizeVal(res.latestV4Info.region)}|${normalizeVal(res.latestV4Info.isp)}|${normalizeVal(res.latestV4Info.asn)}|${normalizeVal(res.latestV4Info.connectionType)}|${normalizeVal(res.latestV4Info.lat)}|${normalizeVal(res.latestV4Info.lon)}|${normalizeVal(res.latestV4Info.timezone)}` : 'none';
     const v6 = res.latestV6Info ? `${normalizeVal(res.latestV6Info.ip)}|${normalizeVal(res.latestV6Info.country)}|${res.latestV6Info.pending === true}|${normalizeVal(res.latestV6Info.countryCode).toUpperCase()}|${normalizeVal(res.latestV6Info.city)}|${normalizeVal(res.latestV6Info.region)}|${normalizeVal(res.latestV6Info.isp)}|${normalizeVal(res.latestV6Info.asn)}|${normalizeVal(res.latestV6Info.connectionType)}|${normalizeVal(res.latestV6Info.lat)}|${normalizeVal(res.latestV6Info.lon)}|${normalizeVal(res.latestV6Info.timezone)}` : 'none';
-    const settings = res.appSettings ? `${res.appSettings.enableAntiLeakShield !== false}_${res.appSettings.antiLeakPolicy || ''}_${res.appSettings.showMap !== false}_${res.appSettings.badgeMode || ''}_${res.appSettings.enableWebRtcScan !== false}_${res.appSettings.warnRouteDivergence === true}_${pendingMaskIp !== null ? pendingMaskIp : res.appSettings?.maskIp === true}_${res.appSettings.showTimeZone === true}` : 'defaults';
+    const ruleListKey = Array.isArray(res.appSettings?.countryRuleList) ? res.appSettings.countryRuleList.join(',') : '';
+    const settings = res.appSettings ? `${res.appSettings.enableAntiLeakShield !== false}_${res.appSettings.antiLeakPolicy || ''}_${res.appSettings.showMap !== false}_${res.appSettings.badgeMode || ''}_${res.appSettings.enableWebRtcScan !== false}_${res.appSettings.warnRouteDivergence === true}_${pendingMaskIp !== null ? pendingMaskIp : res.appSettings?.maskIp === true}_${res.appSettings.showTimeZone === true}_${res.appSettings.showLanguageCheck === true}_${res.appSettings.enableSessionHistory !== false}_${res.appSettings.showStabilityTimer === true}_${res.appSettings.countryRuleMode || 'off'}_${ruleListKey}_${res.appSettings.enableAutoRefresh !== false}` : 'defaults';
     const d = res.routeDivergence;
     const route = d && Array.isArray(d.alts)
       ? `${normalizeVal(d.primaryIp)}|${normalizeVal(d.primarySource)}|${d.alts.map(alt => `${normalizeVal(alt.source)}:${normalizeVal(alt.ip)}:${normalizeVal(alt.geo?.countryCode)}:${normalizeVal(alt.geo?.country)}`).join(',')}`
       : 'none';
-    return `${v4}__${v6}__${settings}__${res.isOffline === true}__${res.probeError === true}__${res.shieldEffective === true}__${route}__${res.v4Unverified === true}__${res.isStale === true}`;
+    const policy = res.webRtcPolicyState ? `${normalizeVal(res.webRtcPolicyState.levelOfControl)}:${normalizeVal(res.webRtcPolicyState.value)}` : 'none';
+    const hist = Array.isArray(res.sessionHistory)
+      ? res.sessionHistory.map(e => `${normalizeVal(e.ip)}:${normalizeVal(e.countryCode)}:${normalizeVal(e.family)}:${normalizeVal(e.ts)}`).join(',')
+      : 'none';
+    return `${v4}__${v6}__${settings}__${res.isOffline === true}__${res.probeError === true}__${res.shieldEffective === true}__${policy}__${route}__${res.v4Unverified === true}__${res.isStale === true}__${normalizeVal(res.lastLatencyMs)}__${normalizeVal(res.connectionStableSince)}__${hist}`;
   }
 
   // Shows when the IP was last checked (every ~3 s while the popup is open), not when the
@@ -996,17 +1407,25 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function readPopupState(callback) {
-    chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'appSettings', 'isOffline', 'probeError', 'shieldEffective', 'routeDivergence', 'v4Unverified', 'lastCheckedAt'], (localRes) => {
+    chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'appSettings', 'isOffline', 'probeError', 'shieldEffective', 'webRtcPolicyState', 'routeDivergence', 'v4Unverified', 'lastCheckedAt'], (localRes) => {
       const base = (chrome.runtime.lastError || !localRes) ? {} : localRes;
       const done = (sessRes) => {
         const sess = sessRes && typeof sessRes === 'object' ? sessRes : {};
         const effectiveCheckedAt = typeof sess.lastCheckedAt === 'number' ? sess.lastCheckedAt : base.lastCheckedAt;
         const isOffline = base.isOffline === true;
         const isStale = !isOffline && base.probeError !== true && isDisplayStale(sess.sessionStale, effectiveCheckedAt);
-        callback({ ...base, lastCheckedAt: effectiveCheckedAt, sessionStale: sess.sessionStale === true, isStale });
+        callback({
+          ...base,
+          lastCheckedAt: effectiveCheckedAt,
+          sessionStale: sess.sessionStale === true,
+          isStale,
+          sessionHistory: Array.isArray(sess.sessionHistory) ? sess.sessionHistory : [],
+          lastLatencyMs: typeof sess.lastLatencyMs === 'number' ? sess.lastLatencyMs : null,
+          connectionStableSince: typeof sess.connectionStableSince === 'number' ? sess.connectionStableSince : null
+        });
       };
       if (chrome.storage.session?.get) {
-        Promise.resolve(chrome.storage.session.get(['lastCheckedAt', 'sessionStale'])).then(done).catch(() => done({}));
+        Promise.resolve(chrome.storage.session.get(['lastCheckedAt', 'sessionStale', 'sessionHistory', 'lastLatencyMs', 'connectionStableSince'])).then(done).catch(() => done({}));
       } else {
         done({});
       }
@@ -1021,10 +1440,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     readPopupState((res) => {
       const currentFingerprint = computeFingerprint(res);
+      const isOffline = res.isOffline === true;
+      const isStale = res.isStale === true;
+      const isPaused = res.appSettings?.enableAutoRefresh === false;
+      const displayV4 = isStale ? null : (res.latestV4Info || null);
+      const displayV6 = isStale ? null : (res.latestV6Info || null);
+      const liveMetaVisible = !isOffline && res.probeError !== true && !isStale && !isPaused && Boolean(displayV4?.ip || displayV6?.ip);
 
       if (hasRenderedOnce && !forceRender && currentFingerprint === lastRenderedFingerprint) {
         lastConnectionHealthy = isHealthyForReview(res);
         renderReviewNudge();
+        renderStabilityPill(res.connectionStableSince, liveMetaVisible && res.appSettings?.showStabilityTimer === true);
         if (res.isStale && lastUpdatedTime) lastUpdatedTime.innerText = 'Checking…';
         else updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
         return;
@@ -1033,16 +1459,12 @@ document.addEventListener('DOMContentLoaded', () => {
       lastRenderedFingerprint = currentFingerprint;
       hasRenderedOnce = true;
 
-      const isOffline = res.isOffline === true;
-      const isStale = res.isStale === true;
       maskIps = pendingMaskIp !== null ? pendingMaskIp : (res.appSettings?.maskIp === true);
       showTimeZone = res.appSettings?.showTimeZone === true;
+      showLanguageCheck = res.appSettings?.showLanguageCheck === true;
       maskToggleBtn?.setAttribute('aria-pressed', String(maskIps));
       if (maskToggleBtn) maskToggleBtn.title = maskIps ? 'Show IP addresses' : 'Hide IP addresses (for screenshots)';
       maskToggleBtn?.setAttribute('aria-label', maskIps ? 'Show IP addresses' : 'Hide IP addresses');
-      const isPaused = res.appSettings?.enableAutoRefresh === false;
-      const displayV4 = isStale ? null : (res.latestV4Info || null);
-      const displayV6 = isStale ? null : (res.latestV6Info || null);
       const pulseDot = document.querySelector('.pulse-dot');
       const subbarLabel = document.querySelector('.subbar-label');
       if (isOffline) {
@@ -1068,6 +1490,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (subbarLabel) subbarLabel.innerText = 'Live Monitor';
       }
 
+      renderCountryRuleAlert(displayV4, displayV6, res.appSettings, isOffline, res.probeError === true, isStale);
       renderIPv4(displayV4, isOffline, res.probeError === true, !!displayV6, !isStale && res.v4Unverified === true);
       const checking = !isOffline && !res.probeError && (isStale || (!displayV4 && !displayV6));
       renderIPv6(displayV6, isOffline, checking, res.probeError === true, displayV4);
@@ -1078,14 +1501,27 @@ document.addEventListener('DOMContentLoaded', () => {
       const showRouteWarning = res.appSettings?.warnRouteDivergence === true;
       renderRouteDivergence(isOffline || res.probeError || isStale || !showRouteWarning ? null : res.routeDivergence, displayV4);
 
+      const externalProtected = res.webRtcPolicyState?.levelOfControl === 'controlled_by_other_extensions' &&
+        res.webRtcPolicyState?.value === 'disable_non_proxied_udp';
       if (!isTogglingShield) {
         const isShieldActive = res.appSettings ? res.appSettings.enableAntiLeakShield !== false : true;
-        setShieldState(isShieldActive ? (res.shieldEffective ? SHIELD_STATES.ON : SHIELD_STATES.ERROR) : SHIELD_STATES.OFF);
+        setShieldState(isShieldActive
+          ? (res.shieldEffective ? SHIELD_STATES.ON : (externalProtected ? SHIELD_STATES.EXTERNAL : SHIELD_STATES.ERROR))
+          : SHIELD_STATES.OFF);
       }
 
-      // Without a fresh, verified public IP a WebRTC candidate cannot be judged as a leak.
-      const unverified = isOffline || res.probeError === true || isStale || res.v4Unverified === true;
-      runSecurityAudit(displayV4, displayV6, res.appSettings, res.shieldEffective, unverified, forceAudit);
+      // Without a fresh, verified, geo-resolved public IP a WebRTC candidate cannot be judged accurately.
+      const exitPending = displayV4?.pending === true || displayV6?.pending === true;
+      const waitingIp = res.probeError === true || isStale || res.v4Unverified === true || exitPending || (!displayV4?.ip && !displayV6?.ip);
+      runSecurityAudit(displayV4, displayV6, res.appSettings, res.shieldEffective, {
+        isOffline,
+        waitingIp,
+        webRtcPolicyState: res.webRtcPolicyState || null
+      }, forceAudit);
+
+      renderSessionHistory(res.sessionHistory, res.appSettings);
+      renderLatencyPill(res.lastLatencyMs, liveMetaVisible);
+      renderStabilityPill(res.connectionStableSince, liveMetaVisible && res.appSettings?.showStabilityTimer === true);
 
       if (isStale && lastUpdatedTime) lastUpdatedTime.innerText = 'Checking…';
       else updateTimestamp(res.lastCheckedAt || res.latestV4Info?.updatedAt || res.latestV6Info?.updatedAt);
@@ -1143,9 +1579,9 @@ document.addEventListener('DOMContentLoaded', () => {
   navigator.connection?.addEventListener?.('change', onConnectionChange);
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && (changes.latestV4Info || changes.latestV6Info || changes.appSettings || changes.isOffline || changes.probeError || changes.shieldEffective || changes.routeDivergence || changes.v4Unverified || changes.lastCheckedAt)) {
+    if (area === 'local' && (changes.latestV4Info || changes.latestV6Info || changes.appSettings || changes.isOffline || changes.probeError || changes.shieldEffective || changes.webRtcPolicyState || changes.routeDivergence || changes.v4Unverified || changes.lastCheckedAt)) {
       loadData(false);
-    } else if (area === 'session' && (changes.lastCheckedAt || changes.sessionStale)) {
+    } else if (area === 'session' && (changes.lastCheckedAt || changes.sessionStale || changes.sessionHistory || changes.lastLatencyMs || changes.connectionStableSince)) {
       loadData(false);
     }
   });

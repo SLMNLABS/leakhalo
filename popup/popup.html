@@ -62,7 +62,11 @@
       <span class="pulse-dot" aria-hidden="true"></span>
       <span class="subbar-label" aria-live="polite">Live Monitor</span>
     </div>
-    <span id="lastUpdatedTime" class="time-stamp">Checking…</span>
+    <div class="subbar-meta">
+      <span id="stabilityPill" class="subbar-pill stability-pill" style="display: none;"></span>
+      <span id="latencyPill" class="subbar-pill latency-pill" style="display: none;"></span>
+      <span id="lastUpdatedTime" class="time-stamp">Checking…</span>
+    </div>
   </div>
 
   <div id="loader" class="shimmer-container" aria-hidden="true">
@@ -72,6 +76,21 @@
   </div>
 
   <main id="content" class="main-stack" style="display: none;">
+
+    <section class="country-rule-alert" id="countryRuleAlert" style="display: none;" role="alert">
+      <div class="country-rule-head">
+        <div class="country-rule-title-wrap">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span id="countryRuleAlertTitle">Country rule triggered</span>
+        </div>
+        <button type="button" id="countryRuleSettingsBtn" class="country-rule-link">Settings</button>
+      </div>
+      <div id="countryRuleAlertBody" class="country-rule-body"></div>
+    </section>
 
     <div id="v4InactivePill" class="compact-pill" style="display: none;" title="No IPv4 address detected on this network">
       <div class="pill-left">
@@ -125,6 +144,10 @@
         <div class="info-row" id="v4TzRow" style="display: none;">
           <span class="info-label">Time zone</span>
           <span id="v4Tz" class="info-val tz-val">-</span>
+        </div>
+        <div class="info-row" id="v4LangRow" style="display: none;">
+          <span class="info-label">Language</span>
+          <span id="v4Lang" class="info-val tz-val">-</span>
         </div>
       </div>
     </section>
@@ -188,6 +211,10 @@
             <span class="info-label">Time zone</span>
             <span id="v6Tz" class="info-val tz-val">-</span>
           </div>
+          <div class="info-row" id="v6LangRow" style="display: none;">
+            <span class="info-label">Language</span>
+            <span id="v6Lang" class="info-val tz-val">-</span>
+          </div>
         </div>
       </section>
 
@@ -206,13 +233,26 @@
         <span class="sec-status clean" id="shieldStatusText">ON</span>
       </button>
       <div class="sec-divider"></div>
-      <div class="sec-item" id="webrtcItem" title="WebRTC Leak Protection Status">
+      <div class="sec-item sec-webrtc" id="webrtcItem" title="WebRTC Leak Protection Status">
         <span class="sec-dot checking" id="webrtcDot" aria-hidden="true"></span>
         <span class="sec-label">WebRTC:</span>
         <span class="sec-status" id="webrtcStatus">Probing...</span>
       </div>
     </div>
- 
+
+    <details id="historyDrawer" class="history-drawer">
+      <summary class="history-summary">
+        <span class="history-summary-left">
+          <svg class="history-chevron" aria-hidden="true" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+          <span id="historyTitle" class="history-title">Session history (0)</span>
+        </span>
+        <button type="button" id="clearHistoryBtn" class="history-clear-btn" title="Clear current session history">Clear</button>
+      </summary>
+      <div id="historyList" class="history-list"></div>
+    </details>
+
     <div id="reviewNudge" class="review-nudge" style="display: none;" role="region" aria-label="Rate LeakHalo">
       <div class="review-nudge-copy">
         <span>Finding LeakHalo useful?</span>

@@ -314,7 +314,7 @@ kex=X25519
     assert(!csp.includes('api.seeip.org'), 'Stale api.seeip.org must never return to CSP');
     assert(!bgCode.includes("method: 'HEAD'"), 'Notification flag check must not use HEAD on chrome-extension:// URLs');
     const origins = new Set((bgCode.match(/https:\/\/[a-z0-9.-]+/gi) || []).map(u => u.toLowerCase()));
-    origins.delete('https://slmn-labs.github.io');
+    origins.delete('https://slmnlabs.github.io');
     for (const origin of origins) {
       assert(csp.includes(origin), `Manifest CSP connect-src missing ${origin}`);
     }
@@ -487,20 +487,52 @@ kex=X25519
     assert(fs.existsSync(path.join(ROOT, 'assets/brand/wordmark-dark.png')), 'missing dark wordmark');
   });
 
-  test('Privacy docs, sidebar copy, and residential tag cleanup match v1.3.3 behavior', () => {
+  test('Privacy docs, sidebar copy, and v1.4.0 URL/privacy unification match spec', () => {
     const privacyHtml = fs.readFileSync(path.join(ROOT, 'privacy.html'), 'utf8');
     const privacyMd = fs.readFileSync(path.join(ROOT, 'PRIVACY.md'), 'utf8');
     const popupCss = fs.readFileSync(path.join(ROOT, 'popup/popup.css'), 'utf8');
+    const storeListingPath = path.join(ROOT, 'STORE_LISTING.md');
+    const projectStatePath = path.join(ROOT, 'PROJECT_STATE.md');
+    assert.strictEqual(manifest.version, '1.4.0', 'manifest.json version must be 1.4.0');
+    assert.strictEqual(manifest.homepage_url, 'https://slmnlabs.github.io/leakhalo/', 'manifest homepage_url must use slmnlabs.github.io');
+    assert(bgCode.includes('https://slmnlabs.github.io/leakhalo/bye.html'), 'uninstall URL must use slmnlabs.github.io');
+    assert(!bgCode.includes('slmn-labs.github.io'), 'legacy slmn-labs.github.io must not remain in background.js');
     for (const [name, doc] of [['privacy.html', privacyHtml], ['PRIVACY.md', privacyMd]]) {
       assert(!doc.includes('www.cloudflare.com'), `${name} must not mention unused www.cloudflare.com`);
+      assert(!doc.includes('slmn-labs.github.io'), `${name} must not reference legacy slmn-labs.github.io`);
+      assert(doc.includes('slmnlabs.github.io'), `${name} must reference slmnlabs.github.io`);
       assert(!/GeoJS,\s*SeeIP/i.test(doc), `${name} must not list SeeIP as a geolocation provider`);
-      assert(doc.includes('icanhazip') && doc.includes('geoMemoryCache') && doc.includes('altSeen'), `${name} must disclose icanhazip, geoMemoryCache, and altSeen`);
+      assert(!doc.includes('api.seeip.org'), `${name} must not mention api.seeip.org`);
+      assert(doc.includes('icanhazip') && doc.includes('geoMemoryCache') && doc.includes('altSeen') && doc.includes('sessionHistory'),
+        `${name} must disclose icanhazip, geoMemoryCache, altSeen, and RAM-only sessionHistory`);
       assert(/Instant change detection[\s\S]*icanhazip/i.test(doc), `${name} must mention icanhazip in Instant change detection`);
+    }
+    if (fs.existsSync(storeListingPath)) {
+      const storeListing = fs.readFileSync(storeListingPath, 'utf8');
+      assert(storeListing.includes('https://github.com/SLMNLABS/leakhalo'), 'STORE_LISTING.md must reference SLMNLABS/leakhalo');
+      assert(storeListing.includes('https://slmnlabs.github.io/leakhalo/privacy.html'), 'STORE_LISTING.md must reference slmnlabs.github.io privacy URL');
+    }
+    if (fs.existsSync(projectStatePath)) {
+      const projectState = fs.readFileSync(projectStatePath, 'utf8');
+      assert(projectState.includes('https://github.com/SLMNLABS/leakhalo'), 'PROJECT_STATE.md must reference SLMNLABS/leakhalo');
+      assert(projectState.includes('https://slmnlabs.github.io/leakhalo/privacy.html'), 'PROJECT_STATE.md must reference slmnlabs.github.io privacy URL');
     }
     assert(!popupCss.includes('.type-tag.residential'), 'Unused .type-tag.residential CSS must be removed');
     assert(!popupJs.includes("'residential'"), 'Speculative residential tag branch must be removed from popup.js');
     assert(optionsHtml.includes('No browsing telemetry · Local storage only'), 'Sidebar footer must accurately state No browsing telemetry');
     assert(optionsHtml.includes('href="https://t.me/SLMN_LABS"'), 'Publisher link must remain SLMN LABS Telegram');
+    for (const id of ['countryRuleAlert', 'countryRuleSettingsBtn', 'v4LangRow', 'v6LangRow', 'latencyPill', 'stabilityPill', 'historyDrawer', 'clearHistoryBtn', 'historyList']) {
+      assert(popupHtml.includes(`id="${id}"`), `popup.html missing v1.4.0 element id="${id}"`);
+    }
+    for (const id of ['setCountryRuleMode', 'countryRuleInput', 'countryRuleAddBtn', 'countryRuleChips', 'setToolbarRing', 'setShowLanguageCheck', 'setShowStabilityTimer', 'setSessionHistory']) {
+      assert(optionsHtml.includes(`id="${id}"`), `options.html missing v1.4.0 control id="${id}"`);
+      assert(optionsJs.includes(`getElementById('${id}')`), `options.js missing reference for id="${id}"`);
+    }
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+    for (const [name, src] of [['popup.html', popupHtml], ['options.html', optionsHtml], ['welcome.html', welcomeHtml]]) {
+      const stripped = src.replace(/[✓✕×]/g, '');
+      assert(!emojiRe.test(stripped), `${name} must contain zero emojis`);
+    }
   });
 
   console.log('\n[6/7] Assets & National Flags Validation:');

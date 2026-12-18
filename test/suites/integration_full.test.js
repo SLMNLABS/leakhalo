@@ -113,6 +113,43 @@ test('End-to-end synchronization across Background, Popup, Options, and Welcome 
   await clock.tick(1600);
   assert.equal(popup.document.getElementById('v4Ip').innerText, '198.51.100.10');
 
+  // 5b. v1.4.0 End-to-End: RAM-only sessionHistory, Latency, Stability Timer, Country Rules alert + Red Ring
+  assert.equal('sessionHistory' in mock.state.localData, false, 'sessionHistory strictly RAM-only');
+  assert.ok(Array.isArray(mock.state.sessionData.sessionHistory) && mock.state.sessionData.sessionHistory.length >= 1);
+  assert.equal(typeof mock.state.sessionData.lastLatencyMs, 'number');
+  assert.equal(typeof mock.state.sessionData.connectionStableSince, 'number');
+
+  // Enable flag mode + Country Rule blocklist for US from Options -> triggers Red Ring + Popup alert + notification
+  options.document.getElementsByName('badgeMode')[0].click(); // 'flag'
+  options.document.getElementById('setShowStabilityTimer').click();
+  options.document.getElementById('setShowLanguageCheck').click();
+  const modeSel = options.document.getElementById('setCountryRuleMode');
+  modeSel.value = 'block';
+  modeSel.dispatchEvent(new DOMEvent('change', { bubbles: true }));
+  options.document.getElementById('countryRuleInput').value = 'US';
+  options.document.getElementById('countryRuleAddBtn').click();
+  await clock.flush();
+  await clock.tick(100);
+  await clock.flush();
+
+  assert.equal(popup.document.getElementById('countryRuleAlert').style.display, 'flex');
+  assert.match(popup.document.getElementById('countryRuleAlertBody').textContent, /US \(United States\) is on your blocklist/);
+  assert.equal(mock.state.toolbar.badgeText, '!');
+  assert.equal(mock.state.toolbar.badgeColor, '#dc2626');
+  assert.ok(mock.state.notifications.some(n => n.id === 'leakhalo-country-rule'));
+  assert.equal(popup.document.getElementById('stabilityPill').style.display, 'inline-block');
+  assert.equal(popup.document.getElementById('latencyPill').style.display, 'inline-block');
+
+  // Clear session history directly from Popup drawer
+  popup.document.getElementById('clearHistoryBtn').click();
+  await clock.flush();
+  assert.equal((mock.state.sessionData.sessionHistory || []).length, 0);
+
+  // Reset country rule to off before startup stale check
+  modeSel.value = 'off';
+  modeSel.dispatchEvent(new DOMEvent('change', { bubbles: true }));
+  await clock.flush();
+
   // 6. Startup stale guard with enableAutoRefresh: false -> toolbar & popup hide yesterday's flag/IP,
   //    then opening a fresh popup triggers CHECK_NETWORK which probes and clears sessionStale live
   await mock.chrome.storage.local.set({

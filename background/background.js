@@ -48,6 +48,12 @@ let clearGeneration = 0;
 const OFFLINE_RETRY_MS = [3_000, 5_000, 10_000, 15_000];
 const offlineRetry = { timer: null, step: 0 };
 const deviceOnline = () => typeof navigator === 'undefined' || navigator.onLine !== false;
+const nowPerfMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+function sanitizeLatencyMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+  return Math.min(30_000, Math.max(1, Math.round(ms)));
+}
+let lastMeasuredV6LatencyMs = null;
 function withTimeout(promise, ms, onTimeout) {
   let timer;
   return Promise.race([
@@ -207,6 +213,75 @@ async function renderSplitFlagIcon(code1, code2) {
   }
 }
 
+const RING_COLORS = { warn: '#f59e0b', danger: '#ef4444' };
+
+// LeakHalo Toolbar Ring: crisp 1px (16px) / 2px (32px) / 3px (48px) alert frame over flag or split flag,
+// backed by a 1px inner dark contrast edge so the ring stands out on both light and dark toolbars.
+async function renderFlagWithRing(codes, ringLevel) {
+  const ringColor = RING_COLORS[ringLevel];
+  if (!ringColor || !Array.isArray(codes) || !codes.length) return null;
+  const isSplit = codes.length >= 2;
+  const [bitmap1, bitmap2] = await Promise.all([
+    loadFlagBitmap(codes[0]),
+    isSplit ? loadFlagBitmap(codes[1]) : Promise.resolve(null)
+  ]);
+  try {
+    if (!bitmap1 || (isSplit && !bitmap2)) return null;
+    const imageData = {};
+    for (const size of ICON_SIZES) {
+      const canvas = iconCanvas(size);
+      if (!canvas) return null;
+      const ctx = canvas.getContext('2d');
+      if (isSplit) {
+        const splitX = Math.round(size / 2);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, splitX, size);
+        ctx.clip();
+        ctx.drawImage(bitmap1, 0, 0, size, size);
+        ctx.restore();
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(splitX, 0, size - splitX, size);
+        ctx.clip();
+        ctx.drawImage(bitmap2, 0, 0, size, size);
+        ctx.restore();
+        const divW = Math.max(1, Math.round(size / 24));
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.fillStyle = '#0b0e14';
+        ctx.fillRect(splitX - Math.floor(divW / 2), 0, divW, size);
+        ctx.globalCompositeOperation = 'source-over';
+      } else {
+        ctx.drawImage(bitmap1, 0, 0, size, size);
+      }
+      const ringW = size <= 16 ? 1 : (size <= 32 ? 2 : 3);
+      // Inner contrast stroke so amber/red stays legible over bright flags & light toolbars.
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.72)';
+      const inner = ringW;
+      const span = size - 2 * inner;
+      if (span > 2) {
+        ctx.fillRect(inner, inner, span, 1);
+        ctx.fillRect(inner, size - inner - 1, span, 1);
+        ctx.fillRect(inner, inner, 1, span);
+        ctx.fillRect(size - inner - 1, inner, 1, span);
+      }
+      // Crisp outer alert frame.
+      ctx.fillStyle = ringColor;
+      ctx.fillRect(0, 0, size, ringW);
+      ctx.fillRect(0, size - ringW, size, ringW);
+      ctx.fillRect(0, 0, ringW, size);
+      ctx.fillRect(size - ringW, 0, ringW, size);
+      imageData[size] = ctx.getImageData(0, 0, size, size);
+    }
+    return { imageData };
+  } catch (err) {
+    return null;
+  } finally {
+    bitmap1?.close?.();
+    bitmap2?.close?.();
+  }
+}
+
 // The grey offline icon never changes, so it is drawn once per worker and reused.
 let disconnectedIcon = null;
 async function renderDisconnectedIcon() {
@@ -247,14 +322,301 @@ let toolbarApplyChain = Promise.resolve();
 let appliedToolbarKey = '';
 
 // Badge text colours chosen for contrast on each badge background.
-const BADGE_TEXT = { '#f59e0b': '#192b35', '#0284c7': '#ffffff', '#64748b': '#ffffff' };
+const BADGE_TEXT = { '#f59e0b': '#192b35', '#0284c7': '#ffffff', '#64748b': '#ffffff', '#dc2626': '#ffffff' };
+
+// Compact zero-dependency ISO country -> primary browser UI languages (Item 9).
+// Unmapped countries are treated as neutral so there are never false positives.
+const COUNTRY_LANGUAGES = {
+  US: ['en'], GB: ['en'], CA: ['en', 'fr'], AU: ['en'], NZ: ['en'], IE: ['en', 'ga'], SG: ['en', 'zh', 'ms', 'ta'],
+  DE: ['de'], AT: ['de'], CH: ['de', 'fr', 'it', 'rm'], LI: ['de'], LU: ['fr', 'de', 'lb'],
+  FR: ['fr'], BE: ['nl', 'fr', 'de'], MC: ['fr'],
+  NL: ['nl'],
+  ES: ['es'], MX: ['es'], AR: ['es'], CO: ['es'], CL: ['es'], PE: ['es'], VE: ['es'], EC: ['es'], UY: ['es'], CR: ['es'], PA: ['es'],
+  PT: ['pt'], BR: ['pt'],
+  IT: ['it'], SM: ['it'],
+  TR: ['tr'],
+  IR: ['fa'], AF: ['fa', 'ps'], TJ: ['tg', 'fa'],
+  RU: ['ru'], BY: ['be', 'ru'], KZ: ['kk', 'ru'],
+  UA: ['uk', 'ru'],
+  PL: ['pl'], CZ: ['cs'], SK: ['sk'], HU: ['hu'], RO: ['ro'], BG: ['bg'], HR: ['hr'], RS: ['sr'], SI: ['sl'], GR: ['el'], CY: ['el', 'tr'],
+  SE: ['sv'], NO: ['no', 'nb', 'nn'], FI: ['fi', 'sv'], DK: ['da'], IS: ['is'], EE: ['et'], LV: ['lv'], LT: ['lt'],
+  JP: ['ja'], KR: ['ko'], CN: ['zh'], TW: ['zh'], HK: ['zh', 'en'], MO: ['zh', 'pt'],
+  VN: ['vi'], TH: ['th'], ID: ['id'], MY: ['ms', 'en'], PH: ['tl', 'fil', 'en'],
+  IN: ['hi', 'en'], PK: ['ur', 'en'], BD: ['bn'],
+  IL: ['he', 'iw', 'ar'], PS: ['ar'],
+  SA: ['ar'], AE: ['ar'], EG: ['ar'], QA: ['ar'], KW: ['ar'], BH: ['ar'], OM: ['ar'], JO: ['ar'], LB: ['ar'], IQ: ['ar'], MA: ['ar', 'fr'], TN: ['ar', 'fr'], DZ: ['ar', 'fr'],
+  ZA: ['en', 'af', 'zu'], NG: ['en'], KE: ['en', 'sw'],
+  AZ: ['az'], AM: ['hy'], GE: ['ka'], UZ: ['uz']
+};
+
+function getBrowserLangCode() {
+  const raw = chrome.i18n?.getUILanguage?.() || (typeof navigator !== 'undefined' && navigator.language) || '';
+  return String(raw).split(/[-_]/)[0].trim().toLowerCase();
+}
+
+function evaluateLanguageConsistency(countryCode) {
+  const code = normalizeCountryCode(countryCode);
+  const expected = code ? COUNTRY_LANGUAGES[code] : null;
+  const browserLang = getBrowserLangCode();
+  if (!expected || !browserLang) return { known: false, match: true, browserLang, expected: [] };
+  return { known: true, match: expected.includes(browserLang), browserLang, expected };
+}
+
+function hasActiveLanguageMismatch(v4Code, v6Code) {
+  for (const code of [v4Code, v6Code]) {
+    if (!code) continue;
+    const res = evaluateLanguageConsistency(code);
+    if (res.known && !res.match) return true;
+  }
+  return false;
+}
+
+function zoneOffsetMinutes(timeZone) {
+  try {
+    const name = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' })
+      .formatToParts(new Date()).find(part => part.type === 'timeZoneName')?.value || '';
+    if (name === 'GMT' || name === 'UTC') return 0;
+    const m = name.match(/^(?:GMT|UTC)([+\-−])(\d{1,2})(?::?(\d{2}))?$/i);
+    return m ? (m[1] === '+' ? 1 : -1) * (Number(m[2]) * 60 + Number(m[3] || 0)) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function hasActiveTimezoneMismatch(v4Info, v6Info) {
+  let browserZone = '';
+  try { browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+  const browserOffset = browserZone ? zoneOffsetMinutes(browserZone) : null;
+  if (browserOffset === null) return false;
+  for (const info of [v4Info, v6Info]) {
+    if (!info?.ip || info.pending === true || !info.timezone || info.timezone === 'N/A') continue;
+    const ipOffset = zoneOffsetMinutes(info.timezone);
+    if (ipOffset !== null && ipOffset !== browserOffset) return true;
+  }
+  return false;
+}
+
+function exitIpKey(v4Info, v6Info) {
+  const v4 = v4Info?.ip ? String(v4Info.ip).trim().toLowerCase() : '';
+  const v6 = v6Info?.ip ? canonicalIPv6(v6Info.ip) : '';
+  return [v4, v6].filter(Boolean).join('|');
+}
+
+function sanitizeCountryRuleList(list) {
+  if (!Array.isArray(list)) return null;
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const code = normalizeCountryCode(raw);
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      out.push(code);
+      if (out.length >= 100) break;
+    }
+  }
+  return out;
+}
+
+function evaluateCountryRule(v4Info, v6Info, settings, isOffline = false, isStale = false) {
+  const mode = settings?.countryRuleMode === 'allow' || settings?.countryRuleMode === 'block' ? settings.countryRuleMode : 'off';
+  const list = sanitizeCountryRuleList(settings?.countryRuleList) || [];
+  if (mode === 'off' || !list.length || isOffline || isStale) {
+    return { violated: false, mode, offendingCodes: [], offendingEntries: [] };
+  }
+  const listSet = new Set(list);
+  const offendingEntries = [];
+  const offendingCodes = [];
+  const seenCodes = new Set();
+  const candidates = [
+    { family: 'IPv4', info: v4Info },
+    { family: 'IPv6', info: v6Info }
+  ];
+  for (const { family, info } of candidates) {
+    if (!info?.ip || info.pending === true) continue;
+    const code = normalizeCountryCode(info.countryCode);
+    if (!code) continue;
+    const bad = mode === 'allow' ? !listSet.has(code) : listSet.has(code);
+    if (bad) {
+      offendingEntries.push({ family, code, country: getFullCountryName(code, info.country) });
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        offendingCodes.push(code);
+      }
+    }
+  }
+  return { violated: offendingEntries.length > 0, mode, offendingCodes, offendingEntries };
+}
+
+let countryRuleNotifyChain = Promise.resolve(false);
+function checkAndNotifyCountryRule(v4Info, v6Info, settings, isOffline = false, isStale = false) {
+  const run = countryRuleNotifyChain.catch(() => false).then(() =>
+    deliverCountryRuleNotification(v4Info, v6Info, settings, isOffline, isStale)
+  );
+  countryRuleNotifyChain = run;
+  return run;
+}
+
+async function deliverCountryRuleNotification(v4Info, v6Info, settings, isOffline = false, isStale = false) {
+  try {
+    const evalRes = evaluateCountryRule(v4Info, v6Info, settings, isOffline, isStale);
+    const sess = await sessionStore.get('lastCountryRuleAlertKey').catch(() => ({}));
+    const prevKey = sess?.lastCountryRuleAlertKey || '';
+    if (!evalRes.violated) {
+      if (prevKey) await persistSessionState({ lastCountryRuleAlertKey: '' });
+      return false;
+    }
+    const key = `${evalRes.mode}|${[...evalRes.offendingCodes].sort().join(',')}`;
+    if (key === prevKey) return false;
+    if (settings && settings.enableNotifications === false) {
+      await persistSessionState({ lastCountryRuleAlertKey: key });
+      return true;
+    }
+    const firstCode = evalRes.offendingCodes[0];
+    let iconUrl = chrome.runtime.getURL('assets/icons/icon48.png');
+    if (firstCode) {
+      const flagCandidate = chrome.runtime.getURL(`assets/flags/flag-${firstCode.toLowerCase()}.png`);
+      try {
+        const flagRes = await fetch(flagCandidate);
+        if (flagRes.ok) {
+          iconUrl = flagCandidate;
+          flagRes.body?.cancel?.().catch(() => {});
+        }
+      } catch (e) {}
+    }
+    const names = [...new Set(evalRes.offendingEntries.map(e => `${e.country} (${e.code})`))].join(', ');
+    const title = evalRes.mode === 'block'
+      ? 'VPN Alert: Blocked Country Detected'
+      : 'VPN Alert: Outside Allowed Countries';
+    const message = evalRes.mode === 'block'
+      ? `${names} is on your blocked country list.`
+      : `${names} is not in your allowed country list.`;
+    const delivered = await createNotification('leakhalo-country-rule', {
+      type: 'basic',
+      iconUrl,
+      title,
+      message,
+      priority: 2
+    });
+    if (delivered) await persistSessionState({ lastCountryRuleAlertKey: key });
+    return delivered;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Item 8: RAM-only session IP/country history — strictly chrome.storage.session, NEVER chrome.storage.local.
+const SESSION_HISTORY_MAX = 10;
+let historyChain = Promise.resolve();
+function recordSessionHistoryEntry(info, family, settings) {
+  const run = historyChain.catch(() => {}).then(async () => {
+    if (!chrome.storage.session) return;
+    if (settings?.enableSessionHistory === false) return;
+    const latestSettings = (await chrome.storage.local.get('appSettings').catch(() => ({})))?.appSettings;
+    if (latestSettings?.enableSessionHistory === false) return;
+    if (!info?.ip || info.pending === true) return;
+    const ip = family === 'v6' ? canonicalIPv6(info.ip) : String(info.ip).trim();
+    const countryCode = normalizeCountryCode(info.countryCode);
+    const country = countryCode ? getFullCountryName(countryCode, info.country) : (info.country || 'Unknown Country');
+    const saved = await chrome.storage.session.get('sessionHistory').catch(() => ({}));
+    const list = Array.isArray(saved?.sessionHistory) ? [...saved.sessionHistory] : [];
+    const lastForFamilyIdx = list.findIndex(entry => entry && entry.family === family);
+    if (lastForFamilyIdx !== -1) {
+      const prev = list[lastForFamilyIdx];
+      if (prev.ip === ip && prev.countryCode === countryCode) return;
+      if (prev.ip === ip && !prev.countryCode && countryCode) {
+        list[lastForFamilyIdx] = { ...prev, countryCode, country };
+        await chrome.storage.session.set({ sessionHistory: list }).catch(() => {});
+        return;
+      }
+    }
+    const next = [{ ip, countryCode, country, family, ts: Date.now() }, ...list].slice(0, SESSION_HISTORY_MAX);
+    await chrome.storage.session.set({ sessionHistory: next }).catch(() => {});
+  });
+  historyChain = run;
+  return run;
+}
+
+function clearSessionHistoryStorage() {
+  const run = historyChain.catch(() => {}).then(async () => {
+    if (!chrome.storage.session) return;
+    if (typeof chrome.storage.session.remove === 'function') {
+      await chrome.storage.session.remove('sessionHistory').catch(() => {});
+    } else {
+      await chrome.storage.session.set({ sessionHistory: [] }).catch(() => {});
+    }
+  });
+  historyChain = run;
+  return run;
+}
+
+// Item 13: RAM-only Connection Stability Timer.
+function buildStableAnchorKey(v4Info, v6Info) {
+  const v4Ip = v4Info?.ip && v4Info.pending !== true ? String(v4Info.ip).trim() : '';
+  const v4Code = v4Ip ? normalizeCountryCode(v4Info.countryCode) : '';
+  const v6Ip = v6Info?.ip && v6Info.pending !== true ? canonicalIPv6(v6Info.ip) : '';
+  const v6Code = v6Ip ? normalizeCountryCode(v6Info.countryCode) : '';
+  if (!v4Ip && !v6Ip) return '';
+  return `${v4Ip}|${v4Code}|${v6Ip}|${v6Code}`;
+}
+
+async function syncConnectionStability(v4Info, v6Info, isOffline = false, probeError = false, isStale = false) {
+  const saved = await sessionStore.get(['connectionStableSince', 'stableAnchorKey']).catch(() => ({}));
+  if (isOffline || probeError || isStale) {
+    if (saved?.connectionStableSince || saved?.stableAnchorKey) {
+      await persistSessionState({ connectionStableSince: null, stableAnchorKey: '' });
+    }
+    return;
+  }
+  const anchor = buildStableAnchorKey(v4Info, v6Info);
+  if (!anchor) {
+    if (saved?.connectionStableSince || saved?.stableAnchorKey) {
+      await persistSessionState({ connectionStableSince: null, stableAnchorKey: '' });
+    }
+    return;
+  }
+  if (anchor !== saved?.stableAnchorKey || typeof saved?.connectionStableSince !== 'number' || !(saved.connectionStableSince > 0)) {
+    await persistSessionState({ connectionStableSince: Date.now(), stableAnchorKey: anchor });
+  }
+}
+
+// Item 12: Smart LeakHalo Toolbar Ring state machine (active ONLY in flag mode over flag/split icons).
+function computeToolbarRingLevel({
+  badgeMode, iconKind, settings, shieldEffective, webRtcPolicyState,
+  webrtcAuditState, exitKey, countryRule, divergence, isV4V6Split, v4Info, v6Info, v4Code, v6Code
+}) {
+  if (badgeMode !== 'flag' || settings?.enableToolbarRing === false) return 'none';
+  if (iconKind !== 'flag' && iconKind !== 'split') return 'none';
+
+  const scanEnabled = settings?.enableWebRtcScan !== false;
+  const audit = scanEnabled && webrtcAuditState && webrtcAuditState.exitIp && webrtcAuditState.exitIp === exitKey
+    ? webrtcAuditState
+    : null;
+
+  if (countryRule?.violated === true || audit?.hasPublicLeak === true) {
+    return 'danger';
+  }
+
+  const externalProtected = webRtcPolicyState?.levelOfControl === 'controlled_by_other_extensions' &&
+    webRtcPolicyState?.value === 'disable_non_proxied_udp';
+  const armorWarn = settings?.enableAntiLeakShield === false ||
+    (settings?.enableAntiLeakShield !== false && shieldEffective === false && !externalProtected);
+  const webrtcWarn = !!(audit && (audit.hasLanVisible === true || audit.hasDifferentRoute === true));
+  const routeWarn = settings?.warnRouteDivergence === true && (!!divergence || isV4V6Split);
+  const tzWarn = settings?.showTimeZone === true && hasActiveTimezoneMismatch(v4Info, v6Info);
+  const langWarn = settings?.showLanguageCheck === true && hasActiveLanguageMismatch(v4Code, v6Code);
+
+  if (armorWarn || webrtcWarn || routeWarn || tzWarn || langWarn) {
+    return 'warn';
+  }
+  return 'none';
+}
 
 // Works out icon, badge and title for the current state without rendering anything: the icon is
 // described ({ kind, codes }) so an unchanged state can be recognised before any drawing.
 async function planToolbar(v4Info, v6Info, isOffline, probeError) {
   const [res, sess] = await Promise.all([
-    chrome.storage.local.get(['appSettings', 'routeDivergence', 'v4Unverified', 'lastCheckedAt']),
-    sessionStore.get(['sessionStale', 'lastCheckedAt']).catch(() => ({}))
+    chrome.storage.local.get(['appSettings', 'routeDivergence', 'v4Unverified', 'lastCheckedAt', 'shieldEffective', 'webRtcPolicyState']),
+    sessionStore.get(['sessionStale', 'lastCheckedAt', 'webrtcAuditState']).catch(() => ({}))
   ]);
   const badgeMode = (res.appSettings && res.appSettings.badgeMode) ? res.appSettings.badgeMode : 'flag';
 
@@ -262,6 +624,7 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
   if (isOffline || probeError) {
     return {
       icon: { kind: 'grey' },
+      ringLevel: 'none',
       // Offline is the grey icon alone; only a provider error adds a badge.
       badgeText: probeError ? 'ERR' : '',
       badgeColor: probeError ? '#f59e0b' : '#64748b',
@@ -274,6 +637,7 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
     const isPaused = res.appSettings?.enableAutoRefresh === false;
     return {
       icon: { kind: 'default' },
+      ringLevel: 'none',
       badgeText: '',
       badgeColor: null,
       title: isPaused ? 'LeakHalo: Auto-check paused (click to check)' : (chrome.i18n?.getMessage?.('defaultTitle') || 'LeakHalo: Checking your connection…')
@@ -293,8 +657,15 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
   const primaryName = primaryCode ? getFullCountryName(primaryCode, v4Code ? v4Info.country : v6Info.country) : '';
   const isV4V6Split = !v4Info?.pending && !v6Info?.pending && !res.v4Unverified &&
     !!(v4Code && v6Code && v4Code !== v6Code);
+  const countryRule = evaluateCountryRule(v4Info, v6Info, res.appSettings, false, false);
 
   const lines = [];
+  if (countryRule.violated) {
+    const ruleCodes = countryRule.offendingCodes.join(', ');
+    lines.push(countryRule.mode === 'block'
+      ? `Country Rule Alert: Blocked country (${ruleCodes})`
+      : `Country Rule Alert: Outside allowed countries (${ruleCodes})`);
+  }
   if (divergence) {
     lines.push('Sites see different IPs',
       `${divergence.primarySource}: ${divergence.primaryIp}${v4Code ? ` (${v4Code})` : ''}`,
@@ -313,7 +684,13 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
   const warning = !!divergence || isV4V6Split;
 
   if (badgeMode === 'off') {
-    return { icon: { kind: 'default' }, badgeText: warning ? '!' : '', badgeColor: '#f59e0b', title };
+    return {
+      icon: { kind: 'default' },
+      ringLevel: 'none',
+      badgeText: countryRule.violated ? '!' : (warning ? '!' : ''),
+      badgeColor: countryRule.violated ? '#dc2626' : '#f59e0b',
+      title
+    };
   }
 
   // Two flags: IPv4/IPv6 split first, otherwise a divergence whose routes are in different countries.
@@ -321,21 +698,45 @@ async function planToolbar(v4Info, v6Info, isOffline, probeError) {
   const icon = primaryCode && secondCode ? { kind: 'split', codes: [v4Code || primaryCode, secondCode] }
     : primaryCode ? { kind: 'flag', codes: [primaryCode] } : { kind: 'default' };
 
+  const ringLevel = computeToolbarRingLevel({
+    badgeMode,
+    iconKind: icon.kind,
+    settings: res.appSettings,
+    shieldEffective: res.shieldEffective,
+    webRtcPolicyState: res.webRtcPolicyState,
+    webrtcAuditState: sess?.webrtcAuditState,
+    exitKey: exitIpKey(v4Info, v6Info),
+    countryRule,
+    divergence,
+    isV4V6Split,
+    v4Info,
+    v6Info,
+    v4Code: v4Info?.pending === true ? '' : v4Code,
+    v6Code: v6Info?.pending === true ? '' : v6Code
+  });
+
   let badgeText = '';
   let badgeColor = null;
   if (badgeMode === 'text' && primaryCode) {
     badgeText = primaryCode;
-    badgeColor = warning ? '#f59e0b' : '#0284c7';
+    badgeColor = countryRule.violated ? '#dc2626' : (warning ? '#f59e0b' : '#0284c7');
+  } else if (countryRule.violated) {
+    badgeText = '!';
+    badgeColor = '#dc2626';
   } else if (divergence) {
     // Same-country or unknown-country divergence still needs a visible marker.
     badgeText = '!';
     badgeColor = '#f59e0b';
   }
-  return { icon, badgeText, badgeColor, title };
+  return { icon, ringLevel, badgeText, badgeColor, title };
 }
 
-async function renderPlannedIcon(icon) {
+async function renderPlannedIcon(icon, ringLevel = 'none') {
   if (icon.kind === 'grey') return (await renderDisconnectedIcon().catch(() => null)) || DEFAULT_ACTION_ICON;
+  if ((icon.kind === 'split' || icon.kind === 'flag') && (ringLevel === 'warn' || ringLevel === 'danger')) {
+    const ringed = await renderFlagWithRing(icon.codes, ringLevel).catch(() => null);
+    if (ringed) return ringed;
+  }
   if (icon.kind === 'split') {
     const split = await renderSplitFlagIcon(icon.codes[0], icon.codes[1]).catch(() => null);
     if (split) return split;
@@ -360,7 +761,7 @@ async function updateToolbarDisplay(v4Info, v6Info, isOffline = false, probeErro
     appliedToolbarKey = '';
     let iconOk = true;
     try {
-      const rendered = await renderPlannedIcon(plan.icon);
+      const rendered = await renderPlannedIcon(plan.icon, plan.ringLevel);
       if (seq !== toolbarRenderSeq) return;
       await chrome.action.setIcon(rendered);
     } catch (e) {
@@ -702,38 +1103,48 @@ async function probePublicIPv4(isManual = false) {
     clearNetworkCooldowns();
   }
   const buster = `_t=${Date.now()}`;
-  const plain = (url, source) => (signal) => fetchWithTimeout(url, { signal }, 2000).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const ip = ((await res.text()) || '').trim();
-    if (isValidIPv4(ip)) return { ip, countryCode: '', source };
-    throw new Error();
-  });
-  const cloudflare = (signal) => fetchWithTimeout(`https://cloudflare.com/cdn-cgi/trace?${buster}`, { signal }, 2000).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const text = await res.text();
-    const ipMatch = text.match(/^ip=([^\r\n]+)/m);
-    const locMatch = text.match(/^loc=([^\r\n]+)/m);
-    if (ipMatch && ipMatch[1].includes(':')) {
-      setCfTraceV6Until(Date.now() + CF_TRACE_V6_SKIP_MS);
-      const err = new Error('CF IPv6 trace');
-      err.code = 'CF_V6_ONLY';
-      throw err;
-    }
-    if (ipMatch && isValidIPv4(ipMatch[1].trim())) {
-      return {
-        ip: ipMatch[1].trim(),
-        countryCode: locMatch && locMatch[1] ? normalizeCountryCode(locMatch[1]) : '',
-        source: 'Cloudflare'
-      };
-    }
-    throw new Error();
-  });
-  const ipify = (signal) => fetchWithTimeout(`https://api.ipify.org?format=json&${buster}`, { signal }, 2000).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const data = await res.json();
-    if (data && isValidIPv4(data.ip)) return { ip: data.ip.trim(), countryCode: '', source: 'ipify' };
-    throw new Error();
-  });
+  const plain = (url, source) => (signal) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(url, { signal }, 2000).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const ip = ((await res.text()) || '').trim();
+      if (isValidIPv4(ip)) return { ip, countryCode: '', source, latencyMs: sanitizeLatencyMs(nowPerfMs() - t0) };
+      throw new Error();
+    });
+  };
+  const cloudflare = (signal) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://cloudflare.com/cdn-cgi/trace?${buster}`, { signal }, 2000).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const text = await res.text();
+      const ipMatch = text.match(/^ip=([^\r\n]+)/m);
+      const locMatch = text.match(/^loc=([^\r\n]+)/m);
+      if (ipMatch && ipMatch[1].includes(':')) {
+        setCfTraceV6Until(Date.now() + CF_TRACE_V6_SKIP_MS);
+        const err = new Error('CF IPv6 trace');
+        err.code = 'CF_V6_ONLY';
+        throw err;
+      }
+      if (ipMatch && isValidIPv4(ipMatch[1].trim())) {
+        return {
+          ip: ipMatch[1].trim(),
+          countryCode: locMatch && locMatch[1] ? normalizeCountryCode(locMatch[1]) : '',
+          source: 'Cloudflare',
+          latencyMs: sanitizeLatencyMs(nowPerfMs() - t0)
+        };
+      }
+      throw new Error();
+    });
+  };
+  const ipify = (signal) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://api.ipify.org?format=json&${buster}`, { signal }, 2000).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (data && isValidIPv4(data.ip)) return { ip: data.ip.trim(), countryCode: '', source: 'ipify', latencyMs: sanitizeLatencyMs(nowPerfMs() - t0) };
+      throw new Error();
+    });
+  };
 
   const edgeSources = [];
   if (Date.now() >= cfTraceV6Until) {
@@ -934,30 +1345,46 @@ const IPV6_TIMEOUT_MS = 2200;
 const IPV6_HEDGE_MS = 700;
 function getFastPublicIPv6() {
   const buster = `_t=${Date.now()}`;
-  const icanhazip = () => fetchWithTimeout(`https://ipv6.icanhazip.com?${buster}`, {}, IPV6_TIMEOUT_MS).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const text = await res.text();
-    if (isValidIPv6(text?.trim())) return canonicalIPv6(text);
-    throw new Error();
-  });
-  const ipify = (timeoutMs) => fetchWithTimeout(`https://api6.ipify.org?format=json&${buster}`, {}, timeoutMs).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const data = await res.json();
-    if (data && isValidIPv6(data.ip)) return canonicalIPv6(data.ip);
-    throw new Error();
-  });
-  const identMe = (timeoutMs) => fetchWithTimeout(`https://v6.ident.me?${buster}`, {}, timeoutMs).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const text = await res.text();
-    if (isValidIPv6(text?.trim())) return canonicalIPv6(text);
-    throw new Error();
-  });
-  const seeIp = (timeoutMs) => fetchWithTimeout(`https://ipv6.seeip.org?${buster}`, {}, timeoutMs).then(async (res) => {
-    if (!res.ok) throw new Error();
-    const text = await res.text();
-    if (isValidIPv6(text?.trim())) return canonicalIPv6(text);
-    throw new Error();
-  });
+  const recordV6 = (ip, t0) => {
+    lastMeasuredV6LatencyMs = sanitizeLatencyMs(nowPerfMs() - t0);
+    return canonicalIPv6(ip);
+  };
+  const icanhazip = () => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://ipv6.icanhazip.com?${buster}`, {}, IPV6_TIMEOUT_MS).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const text = await res.text();
+      if (isValidIPv6(text?.trim())) return recordV6(text, t0);
+      throw new Error();
+    });
+  };
+  const ipify = (timeoutMs) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://api6.ipify.org?format=json&${buster}`, {}, timeoutMs).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (data && isValidIPv6(data.ip)) return recordV6(data.ip, t0);
+      throw new Error();
+    });
+  };
+  const identMe = (timeoutMs) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://v6.ident.me?${buster}`, {}, timeoutMs).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const text = await res.text();
+      if (isValidIPv6(text?.trim())) return recordV6(text, t0);
+      throw new Error();
+    });
+  };
+  const seeIp = (timeoutMs) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://ipv6.seeip.org?${buster}`, {}, timeoutMs).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const text = await res.text();
+      if (isValidIPv6(text?.trim())) return recordV6(text, t0);
+      throw new Error();
+    });
+  };
   return new Promise((resolve) => {
     const started = Date.now();
     let primaryDone = false, primaryIp = null, backup = null, settled = false;
@@ -1424,7 +1851,16 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
       if (!deviceOnline()) {
         resetErrGrace();
         const nowOff = Date.now();
-        if (current()) await persistSessionState({ lastCheckedAt: nowOff, sessionStale: false });
+        if (current()) {
+          await persistSessionState({
+            lastCheckedAt: nowOff,
+            sessionStale: false,
+            lastLatencyMs: null,
+            connectionStableSince: null,
+            stableAnchorKey: '',
+            lastCountryRuleAlertKey: ''
+          });
+        }
         await commit({ isOffline: true, probeError: false, lastCheckedAt: nowOff });
         if (stored.appSettings?.enableAutoRefresh !== false && current()) scheduleOfflineRetry(false);
         await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, true, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
@@ -1469,7 +1905,16 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
         const nowFail = Date.now();
         if (isOffline) {
           resetErrGrace();
-          if (current()) await persistSessionState({ lastCheckedAt: nowFail, sessionStale: false });
+          if (current()) {
+            await persistSessionState({
+              lastCheckedAt: nowFail,
+              sessionStale: false,
+              lastLatencyMs: null,
+              connectionStableSince: null,
+              stableAnchorKey: '',
+              lastCountryRuleAlertKey: ''
+            });
+          }
           await commit({ isOffline: true, probeError: false, lastCheckedAt: nowFail });
           if (autoEnabled && current()) scheduleOfflineRetry();
           await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, true, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
@@ -1488,7 +1933,15 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
         }
         const failureDuration = Date.now() - errFailureStartedAt;
         if (!autoEnabled || isManual || failureDuration >= ERR_GRACE_MS) {
-          if (current()) await persistSessionState({ lastCheckedAt: nowFail, sessionStale: false });
+          if (current()) {
+            await persistSessionState({
+              lastCheckedAt: nowFail,
+              sessionStale: false,
+              lastLatencyMs: null,
+              connectionStableSince: null,
+              stableAnchorKey: ''
+            });
+          }
           await commit({ isOffline: false, probeError: true, lastCheckedAt: nowFail });
           if (autoEnabled && current()) scheduleErrRetry(10_000);
           await withTimeout(current() && updateToolbarDisplay(cachedV4, cachedV6, false, true).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
@@ -1525,8 +1978,12 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
         : (v6Resolved ? (fastV6 ? (cachedV6?.ip && canonicalIPv6(cachedV6.ip) === fastV6 ? cachedV6 : makePendingGeoInfo(fastV6)) : null) : cachedV6);
       const keepStale = wasStale && !fastV4 && !(v6Resolved && fastV6);
       const nowChecked = Date.now();
+      const measuredLatency = fastV4?.latencyMs ?? observation.edge?.latencyMs ?? observation.independent?.latencyMs ?? (v6Resolved && fastV6 ? lastMeasuredV6LatencyMs : null);
       if (current()) {
-        await persistSessionState(keepStale ? { lastCheckedAt: nowChecked } : { lastCheckedAt: nowChecked, sessionStale: false });
+        const sessPatch = keepStale ? { lastCheckedAt: nowChecked } : { lastCheckedAt: nowChecked, sessionStale: false };
+        if (typeof measuredLatency === 'number') sessPatch.lastLatencyMs = measuredLatency;
+        if (v4Changed) sessPatch.webrtcAuditState = null;
+        await persistSessionState(sessPatch);
       }
       const updateObj = {};
       if (stored.isOffline !== false) updateObj.isOffline = false;
@@ -1681,6 +2138,14 @@ async function fetchAllBackgroundLocations(forceRefresh = false, minimumInterval
       if (JSON.stringify(cachedV4) !== JSON.stringify(finalV4)) updateObj.latestV4Info = finalV4;
       if (JSON.stringify(cachedV6) !== JSON.stringify(finalV6)) updateObj.latestV6Info = finalV6;
       await commit(updateObj);
+      if (current()) {
+        if (v6Changed) await persistSessionState({ webrtcAuditState: null });
+        const freshSettings = (await chrome.storage.local.get('appSettings').catch(() => ({})))?.appSettings || stored.appSettings;
+        await recordSessionHistoryEntry(finalV4, 'v4', freshSettings);
+        await recordSessionHistoryEntry(finalV6, 'v6', freshSettings);
+        await syncConnectionStability(finalV4, finalV6, false, false, false);
+        await checkAndNotifyCountryRule(finalV4, finalV6, freshSettings, false, false);
+      }
       await withTimeout(current() && updateToolbarDisplay(finalV4, finalV6, false).catch(() => {}), TOOLBAR_WAIT_MS, () => {});
 
       return result(finalV4, finalV6);
@@ -1712,27 +2177,38 @@ const requestedWebRtcPolicy = (settings) => WEBRTC_POLICIES.includes(settings?.a
 // The two browser settings are applied independently: a failure of one never skips the other.
 async function applyPrivacyShieldNow() {
   let effective = false;
+  let webRtcPolicyState = null;
   const settings = (await chrome.storage.local.get('appSettings').catch(() => ({}))).appSettings || {};
   const network = chrome.privacy?.network;
-  try {
-    if (network?.webRTCIPHandlingPolicy) {
+  if (network?.webRTCIPHandlingPolicy) {
+    const policyMode = requestedWebRtcPolicy(settings);
+    try {
       if (settings.enableAntiLeakShield !== false) {
-        const policyMode = requestedWebRtcPolicy(settings);
         await network.webRTCIPHandlingPolicy.set({ value: policyMode });
-        const current = await network.webRTCIPHandlingPolicy.get({});
-        effective = current.value === policyMode && current.levelOfControl === 'controlled_by_this_extension';
       } else {
         await network.webRTCIPHandlingPolicy.clear({});
       }
-    }
-  } catch (err) {}
+    } catch (err) {}
+    try {
+      const current = await network.webRTCIPHandlingPolicy.get({});
+      if (current && typeof current === 'object') {
+        webRtcPolicyState = { value: current.value || '', levelOfControl: current.levelOfControl || '' };
+        if (settings.enableAntiLeakShield !== false) {
+          effective = current.value === policyMode && current.levelOfControl === 'controlled_by_this_extension';
+        }
+      }
+    } catch (err) {}
+  }
   try {
     if (network?.networkPredictionEnabled) {
       if (settings.enableDnsPrefetchBlock !== false) await network.networkPredictionEnabled.set({ value: false });
       else await network.networkPredictionEnabled.clear({});
     }
   } catch (err) {}
-  await chrome.storage.local.set({ shieldEffective: effective });
+  const strictProtected = (settings.enableAntiLeakShield !== false && effective && requestedWebRtcPolicy(settings) === 'disable_non_proxied_udp') ||
+    (webRtcPolicyState?.levelOfControl === 'controlled_by_other_extensions' && webRtcPolicyState?.value === 'disable_non_proxied_udp');
+  if (strictProtected) await persistSessionState({ webrtcAuditState: null });
+  await chrome.storage.local.set({ shieldEffective: effective, webRtcPolicyState });
   return effective;
 }
 
@@ -2043,7 +2519,14 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  persistSessionState({ sessionStale: true }).then(() => {
+  persistSessionState({
+    sessionStale: true,
+    connectionStableSince: null,
+    stableAnchorKey: '',
+    lastLatencyMs: null,
+    webrtcAuditState: null,
+    lastCountryRuleAlertKey: ''
+  }).then(() => {
     chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError'], (res) => {
       updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, res.isOffline || false, res.probeError === true).catch(() => {});
     });
@@ -2082,6 +2565,7 @@ async function clearStoredIpData() {
   v6RestState.nextProbeAt = 0;
   lastTraceKey = '';
   lastUnverifiedWatcherAt = 0;
+  lastMeasuredV6LatencyMs = null;
   traceSucceededOnce = false;
   traceFailureTriggered = false;
   await chrome.storage.local.remove(IP_DATA_KEYS);
@@ -2099,18 +2583,30 @@ async function clearStoredIpData() {
 
 // The settings pages may change, with their allowed values. Anything else in a patch is ignored.
 const BOOLEAN_SETTINGS = ['enableNotifications', 'notifyIPv6', 'enableAutoRefresh', 'enableFastDetection', 'warnRouteDivergence',
-  'showMap', 'enableAntiLeakShield', 'enableDnsPrefetchBlock', 'enableWebRtcScan', 'showTimeZone', 'maskIp'];
-const CHOICE_SETTINGS = { antiLeakPolicy: WEBRTC_POLICIES, badgeMode: ['flag', 'text', 'off'], optionsTheme: ['light', 'dark', 'system'] };
+  'enableSessionHistory', 'showMap', 'enableAntiLeakShield', 'enableDnsPrefetchBlock', 'enableWebRtcScan', 'showTimeZone',
+  'showLanguageCheck', 'enableToolbarRing', 'showStabilityTimer', 'maskIp'];
+const CHOICE_SETTINGS = {
+  antiLeakPolicy: WEBRTC_POLICIES,
+  badgeMode: ['flag', 'text', 'off'],
+  optionsTheme: ['light', 'dark', 'system'],
+  countryRuleMode: ['off', 'allow', 'block']
+};
 function validSettingsPatch(patch) {
   const clean = {};
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return clean;
   for (const [key, value] of Object.entries(patch)) {
-    if (BOOLEAN_SETTINGS.includes(key) ? typeof value === 'boolean' : CHOICE_SETTINGS[key]?.includes(value)) clean[key] = value;
+    if (key === 'countryRuleList') {
+      const list = sanitizeCountryRuleList(value);
+      if (list !== null) clean.countryRuleList = list;
+    } else if (BOOLEAN_SETTINGS.includes(key) ? typeof value === 'boolean' : CHOICE_SETTINGS[key]?.includes(value)) {
+      clean[key] = value;
+    }
   }
   return clean;
 }
 const PRIVACY_KEYS = ['enableAntiLeakShield', 'antiLeakPolicy', 'enableDnsPrefetchBlock'];
-const TOOLBAR_KEYS = ['badgeMode', 'warnRouteDivergence'];
+const TOOLBAR_KEYS = ['badgeMode', 'warnRouteDivergence', 'enableToolbarRing', 'enableAntiLeakShield',
+  'antiLeakPolicy', 'enableWebRtcScan', 'showTimeZone', 'showLanguageCheck', 'countryRuleMode', 'countryRuleList'];
 
 // Every page changes settings through this queue, field by field, so two pages saving at the same
 // time can never overwrite each other's choice with a stale copy.
@@ -2123,8 +2619,17 @@ function updateSettings(patch) {
     const previous = appSettings || {};
     const fields = validSettingsPatch(typeof patch === 'function' ? patch(previous) : patch);
     const next = { ...previous, ...fields };
-    const changed = (key) => key in fields && fields[key] !== previous[key];
+    const changed = (key) => {
+      if (!(key in fields)) return false;
+      if (Array.isArray(fields[key]) || Array.isArray(previous[key])) {
+        return JSON.stringify(fields[key] || []) !== JSON.stringify(previous[key] || []);
+      }
+      return fields[key] !== previous[key];
+    };
     if (Object.keys(fields).some(changed)) await chrome.storage.local.set({ appSettings: next });
+    if (changed('enableSessionHistory') && next.enableSessionHistory === false) {
+      await clearSessionHistoryStorage();
+    }
     // Re-applied when a privacy field changed, and as a retry while the policy is not confirmed.
     const privacyChanged = PRIVACY_KEYS.some(changed);
     const retryNeeded = next.enableAntiLeakShield !== false && storedEffective !== true;
@@ -2140,6 +2645,15 @@ function updateSettings(patch) {
     }
     if (changed('enableFastDetection') || changed('enableAutoRefresh')) {
       syncWatcher().catch(() => {});
+    }
+    if (changed('countryRuleMode') || changed('countryRuleList')) {
+      const [res, sess] = await Promise.all([
+        chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError', 'lastCheckedAt']),
+        sessionStore.get(['sessionStale', 'lastCheckedAt']).catch(() => ({}))
+      ]);
+      const effChecked = typeof sess?.lastCheckedAt === 'number' ? sess.lastCheckedAt : res.lastCheckedAt;
+      const stale = isDisplayStale(sess?.sessionStale, effChecked);
+      await checkAndNotifyCountryRule(res.latestV4Info || null, res.latestV6Info || null, next, res.isOffline === true || res.probeError === true, stale);
     }
     if (TOOLBAR_KEYS.some(changed)) {
       const res = await chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError']);
@@ -2169,6 +2683,37 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     clearStoredIpData().then(() => sendResponse({ status: 'ok' })).catch(() => sendResponse({ status: 'error' }));
     return true;
   }
+  if (request.type === 'CLEAR_SESSION_HISTORY') {
+    clearSessionHistoryStorage().then(() => sendResponse({ status: 'ok' })).catch(() => sendResponse({ status: 'error' }));
+    return true;
+  }
+  if (request.type === 'RESOLVE_IP_GEO') {
+    const ip = typeof request.ip === 'string' ? request.ip.trim() : '';
+    if (!isValidIPv4(ip) && !isValidIPv6(ip)) {
+      sendResponse({ status: 'error', error: 'invalid_ip' });
+      return false;
+    }
+    getGeoLocation(ip, '', true)
+      .then((geo) => sendResponse({ status: 'ok', geo }))
+      .catch(() => sendResponse({ status: 'error' }));
+    return true;
+  }
+  if (request.type === 'WEBRTC_AUDIT_RESULT') {
+    const auditState = {
+      exitIp: typeof request.exitIp === 'string' ? request.exitIp.trim() : '',
+      status: typeof request.status === 'string' ? request.status.trim() : '',
+      hasPublicLeak: request.hasPublicLeak === true,
+      hasLanVisible: request.hasLanVisible === true,
+      hasDifferentRoute: request.hasDifferentRoute === true,
+      updatedAt: Date.now()
+    };
+    persistSessionState({ webrtcAuditState: auditState })
+      .then(() => chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError']))
+      .then((res) => updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, res.isOffline || false, res.probeError === true))
+      .then(() => sendResponse({ status: 'ok' }))
+      .catch(() => sendResponse({ status: 'error' }));
+    return true;
+  }
   if (request.type === 'REFRESH_NOW') {
     fetchAllBackgroundLocations(true, PROBE_INTERVAL_MS, true).then((data) => sendResponse({ status: 'ok', data })).catch(() => sendResponse({ status: 'error' }));
     return true;
@@ -2191,15 +2736,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError'], (res) => {
-  updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, res.isOffline || false, res.probeError === true);
+applyPrivacyShield().finally(() => {
+  chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'isOffline', 'probeError'], (res) => {
+    updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, res.isOffline || false, res.probeError === true);
+  });
 });
-applyPrivacyShield();
 chrome.storage.local.remove?.('fastChannelIp');
 // Removing the extension opens a one-tap "why?" page; it receives only the version and UI language.
 try {
   const lang = chrome.i18n?.getUILanguage?.() || '';
-  chrome.runtime.setUninstallURL?.(`https://slmn-labs.github.io/leakhalo/bye.html?v=${encodeURIComponent(chrome.runtime.getManifest().version)}&l=${encodeURIComponent(lang)}`)?.catch?.(() => {});
+  chrome.runtime.setUninstallURL?.(`https://slmnlabs.github.io/leakhalo/bye.html?v=${encodeURIComponent(chrome.runtime.getManifest().version)}&l=${encodeURIComponent(lang)}`)?.catch?.(() => {});
 } catch (e) {}
 syncWatcher(WATCH_INTERVAL_MS).catch(() => {});
 chrome.storage.onChanged?.addListener((changes, area) => {
@@ -2229,6 +2775,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     autoChecksEnabled().then(async (on) => {
       if (on) return fetchAllBackgroundLocations(true);
       const res = await chrome.storage.local.get(['latestV4Info', 'latestV6Info']);
+      await persistSessionState({ lastLatencyMs: null, connectionStableSince: null, stableAnchorKey: '' });
       await chrome.storage.local.set({ isOffline: true, probeError: false });
       await updateToolbarDisplay(res.latestV4Info || null, res.latestV6Info || null, true, false);
     }).catch(() => {});
@@ -2241,10 +2788,17 @@ if (webRtcPolicy?.onChange) {
   webRtcPolicy.onChange.addListener((details) => {
     if (details.incognitoSpecific) return;
     privacyChain = privacyChain.catch(() => false).then(async () => {
-      const { appSettings } = await chrome.storage.local.get('appSettings');
+      const { appSettings, latestV4Info, latestV6Info, isOffline, probeError } = await chrome.storage.local.get([
+        'appSettings', 'latestV4Info', 'latestV6Info', 'isOffline', 'probeError'
+      ]);
+      const webRtcPolicyState = { value: details.value || '', levelOfControl: details.levelOfControl || '' };
       const shieldEffective = appSettings?.enableAntiLeakShield !== false &&
         details.value === requestedWebRtcPolicy(appSettings) && details.levelOfControl === 'controlled_by_this_extension';
-      await chrome.storage.local.set({ shieldEffective });
+      const strictProtected = (shieldEffective && requestedWebRtcPolicy(appSettings) === 'disable_non_proxied_udp') ||
+        (webRtcPolicyState.levelOfControl === 'controlled_by_other_extensions' && webRtcPolicyState.value === 'disable_non_proxied_udp');
+      if (strictProtected) await persistSessionState({ webrtcAuditState: null });
+      await chrome.storage.local.set({ shieldEffective, webRtcPolicyState });
+      await updateToolbarDisplay(latestV4Info || null, latestV6Info || null, isOffline || false, probeError === true).catch(() => {});
       return shieldEffective;
     });
     return privacyChain;

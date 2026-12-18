@@ -747,6 +747,127 @@ fieldset.is-hidden {
   display: none;
 }
 
+/* Country Rules Controls (Item 7) */
+.country-rule-header-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.country-rule-header-row .subgroup-description {
+  margin-bottom: 0;
+}
+
+.select-control {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink-heading);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.select-control:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.country-rule-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: opacity 0.2s;
+}
+
+.country-rule-controls.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.country-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.text-input {
+  flex: 1;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink-heading);
+  font-size: 13px;
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+  background: var(--surface);
+}
+
+.country-rule-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 16px;
+}
+
+.country-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.country-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  color: var(--ink-heading);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.country-chip-code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.country-chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.country-chip-remove:hover,
+.country-chip-remove:focus-visible {
+  background: var(--danger-bg);
+  color: var(--danger);
+  outline: none;
+}
+
 /* --------------------------------------------------------------------------
    Toolbar Icon Mode Option Cards
    -------------------------------------------------------------------------- */
@@ -1123,6 +1244,10 @@ fieldset.is-hidden {
   .setting-row:has(.theme-switch) .theme-switch {
     justify-self: start;
     width: fit-content;
+  }
+  .country-rule-header-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
   .section-card { padding: 18px 16px 8px; }
 }

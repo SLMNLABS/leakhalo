@@ -1922,6 +1922,481 @@ test('v1.3.3 Hedged IPv4 + Amazon fallback, 429 cooldown clear on v4Changed, ses
   hLateV6.teardown();
 });
 
+test('v1.4.0 Item 3 (RESOLVE_IP_GEO, webRtcPolicyState, WEBRTC_AUDIT_RESULT) & Item 12 (LeakHalo Toolbar Ring)', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj,
+    blob: async () => ({ size: 32 })
+  });
+  let geoHits = 0;
+  let curV4 = '198.51.100.10';
+  let curV6 = null;
+  let policyCtrl = 'controlled_by_this_extension';
+  let policyVal = 'disable_non_proxied_udp';
+
+  const h = createBackgroundHarness({
+    initialLocal: {
+      appSettings: {
+        enableFastDetection: false,
+        enableAntiLeakShield: true,
+        antiLeakPolicy: 'disable_non_proxied_udp',
+        enableToolbarRing: true,
+        badgeMode: 'flag'
+      }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('chrome-extension://')) return body('png', true, 200);
+      if (url.startsWith('https://cloudflare.com/')) return body(`ip=${curV4}\nloc=US\n`);
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: curV4 });
+      if (url.startsWith('https://ipv6.icanhazip.com')) return curV6 ? body(`${curV6}\n`) : body('', false, 500);
+      if (url.startsWith('https://ipwho.is/')) {
+        geoHits++;
+        if (url.includes('203.0.113.50')) {
+          return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'Hetzner', asn: 24940 }, timezone: { id: 'Europe/Berlin' } });
+        }
+        return body({ success: true, country_code: 'US', country: 'United States', city: 'New York', connection: { isp: 'TestISP', asn: 64500 }, timezone: { id: 'America/New_York' } });
+      }
+      return body('', false, 500);
+    }
+  });
+  // Override policy mock to expose external control transitions
+  h.chrome.privacy.network.webRTCIPHandlingPolicy.get = async () => ({ value: policyVal, levelOfControl: policyCtrl });
+  h.chrome.privacy.network.webRTCIPHandlingPolicy.set = async ({ value }) => {
+    if (policyCtrl === 'controlled_by_this_extension') policyVal = value;
+  };
+  h.chrome.privacy.network.webRTCIPHandlingPolicy.clear = async () => {
+    if (policyCtrl === 'controlled_by_this_extension') policyVal = 'default';
+  };
+
+  const send = (msg, senderId = 'leakhalo-test-id') => new Promise(resolve => {
+    const ret = h.listeners.message(msg, { id: senderId }, resolve);
+    if (ret === false) resolve({ rejected: true });
+  });
+
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  await vm.runInContext('applyPrivacyShield()', h.context);
+  assert.equal(h.localData.webRtcPolicyState?.value, 'disable_non_proxied_udp');
+  assert.equal(h.localData.webRtcPolicyState?.levelOfControl, 'controlled_by_this_extension');
+  assert.equal(h.localData.shieldEffective, true);
+
+  // 1. RESOLVE_IP_GEO validation & cache reuse
+  const badPriv = await send({ type: 'RESOLVE_IP_GEO', ip: '192.168.1.1' });
+  assert.equal(badPriv.status, 'error');
+  const badLoop = await send({ type: 'RESOLVE_IP_GEO', ip: '127.0.0.1' });
+  assert.equal(badLoop.status, 'error');
+  const badNonStr = await send({ type: 'RESOLVE_IP_GEO', ip: 12345 });
+  assert.equal(badNonStr.status, 'error');
+  const badSender = await send({ type: 'RESOLVE_IP_GEO', ip: '203.0.113.50' }, 'other-ext');
+  assert.equal(badSender.rejected, true);
+
+  const hitsBefore = geoHits;
+  const resolved1 = await send({ type: 'RESOLVE_IP_GEO', ip: '203.0.113.50' });
+  assert.equal(resolved1.status, 'ok');
+  assert.equal(resolved1.geo.countryCode, 'DE');
+  const resolved2 = await send({ type: 'RESOLVE_IP_GEO', ip: '203.0.113.50' });
+  assert.equal(resolved2.status, 'ok');
+  assert.equal(geoHits, hitsBefore + 1, 'RESOLVE_IP_GEO reuses geoMemoryCache');
+
+  const planNow = () => vm.runInContext('(async () => planToolbar((await chrome.storage.local.get("latestV4Info")).latestV4Info, null, false, false))()', h.context);
+
+  // 2. Safe state -> clean flag path (ringLevel === 'none')
+  const safePlan = await planNow();
+  assert.equal(safePlan.ringLevel, 'none');
+  await vm.runInContext('(async () => updateToolbarDisplay((await chrome.storage.local.get("latestV4Info")).latestV4Info, null, false, false))()', h.context);
+  assert.match(h.toolbar.icon?.path?.['16'] || '', /flag-us\.png/, 'Safe flag renders cleanly with no ring');
+
+  // 3. WEBRTC_AUDIT_RESULT public leak -> danger red ring (imageData)
+  const rAuditLeak = await send({
+    type: 'WEBRTC_AUDIT_RESULT',
+    exitIp: '198.51.100.10',
+    status: 'leak',
+    hasPublicLeak: true,
+    hasLanVisible: false,
+    hasDifferentRoute: false
+  });
+  assert.equal(rAuditLeak.status, 'ok');
+  assert.equal(h.sessionData.webrtcAuditState.hasPublicLeak, true);
+  assert.ok(h.toolbar.icon?.imageData, 'Red danger ring rendered as OffscreenCanvas imageData');
+
+  const dangerPlan = await planNow();
+  assert.equal(dangerPlan.ringLevel, 'danger');
+
+  // 4. Ring disabled when badgeMode !== 'flag' or enableToolbarRing === false
+  await send({ type: 'UPDATE_SETTINGS', patch: { badgeMode: 'text' } });
+  const textPlan = await planNow();
+  assert.equal(textPlan.ringLevel, 'none', 'No ring in text badge mode');
+  await send({ type: 'UPDATE_SETTINGS', patch: { badgeMode: 'flag', enableToolbarRing: false } });
+  const offRingPlan = await planNow();
+  assert.equal(offRingPlan.ringLevel, 'none', 'No ring when enableToolbarRing is false');
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableToolbarRing: true } });
+
+  // 5. LAN visible / different route -> warn yellow ring; stale exitIp does not trigger ring
+  await send({
+    type: 'WEBRTC_AUDIT_RESULT',
+    exitIp: '198.51.100.10',
+    status: 'lan_visible',
+    hasPublicLeak: false,
+    hasLanVisible: true,
+    hasDifferentRoute: false
+  });
+  const lanPlan = await planNow();
+  assert.equal(lanPlan.ringLevel, 'warn');
+
+  await send({
+    type: 'WEBRTC_AUDIT_RESULT',
+    exitIp: '198.51.100.99',
+    status: 'leak',
+    hasPublicLeak: true
+  });
+  const staleAuditPlan = await planNow();
+  assert.equal(staleAuditPlan.ringLevel, 'none', 'Audit for different exitIp never triggers ring');
+
+  // 6. External extension strict policy -> NO warn ring; looser external policy -> warn ring
+  policyCtrl = 'controlled_by_other_extensions';
+  policyVal = 'disable_non_proxied_udp';
+  await h.listeners.policy({ value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_other_extensions' });
+  assert.equal(h.localData.shieldEffective, false);
+  assert.equal(h.localData.webRtcPolicyState.value, 'disable_non_proxied_udp');
+  assert.equal(h.sessionData.webrtcAuditState, null, 'External strict policy clears webrtcAuditState');
+  const extProtectedPlan = await planNow();
+  assert.equal(extProtectedPlan.ringLevel, 'none', 'Protected (External) produces clean flag with no warn ring');
+
+  policyVal = 'default';
+  await h.listeners.policy({ value: 'default', levelOfControl: 'controlled_by_other_extensions' });
+  const extLoosePlan = await planNow();
+  assert.equal(extLoosePlan.ringLevel, 'warn', 'Unprotected external takeover shows warn ring');
+
+  // Restore control and test Armor OFF -> warn ring, then Armor ON -> clears webrtcAuditState
+  policyCtrl = 'controlled_by_this_extension';
+  policyVal = 'disable_non_proxied_udp';
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableAntiLeakShield: false } });
+  const armorOffPlan = await planNow();
+  assert.equal(armorOffPlan.ringLevel, 'warn');
+  await send({ type: 'WEBRTC_AUDIT_RESULT', exitIp: '198.51.100.10', status: 'leak', hasPublicLeak: true });
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableAntiLeakShield: true, antiLeakPolicy: 'disable_non_proxied_udp' } });
+  assert.equal(h.sessionData.webrtcAuditState, null, 'Turning strict Armor ON clears webrtcAuditState');
+
+  // 7. Split flag with ring + fallback when canvas unavailable + invalid ring args
+  const splitRing = await vm.runInContext('renderFlagWithRing(["US", "DE"], "danger")', h.context);
+  assert.ok(splitRing && splitRing.imageData, 'renderFlagWithRing renders split flag with danger ring');
+  assert.equal(await vm.runInContext('renderFlagWithRing(["US"], "none")', h.context), null);
+  assert.equal(await vm.runInContext('renderFlagWithRing(["invalid"], "warn")', h.context), null);
+
+  // Canvas throwing inside renderFlagWithRing returns null cleanly
+  const origOC = h.context.OffscreenCanvas;
+  h.context.OffscreenCanvas = function() { throw new Error('canvas err'); };
+  assert.equal(await vm.runInContext('renderFlagWithRing(["US"], "warn")', h.context), null);
+  h.context.OffscreenCanvas = undefined;
+  assert.equal(await vm.runInContext('renderFlagWithRing(["US"], "warn")', h.context), null);
+  h.context.OffscreenCanvas = origOC;
+
+  // 8. Timezone & Language mismatch trigger warn ring ONLY when enabled
+  h.chrome.i18n.getUILanguage = () => 'de-DE';
+  await send({ type: 'UPDATE_SETTINGS', patch: { showLanguageCheck: true } });
+  const langWarnPlan = await planNow();
+  assert.equal(langWarnPlan.ringLevel, 'warn', 'Language mismatch triggers warn ring when showLanguageCheck is on');
+  assert.equal(vm.runInContext('evaluateLanguageConsistency("AQ").known', h.context), false, 'Unmapped country is neutral');
+  h.chrome.i18n.getUILanguage = () => 'en-US';
+  assert.equal(vm.runInContext('hasActiveLanguageMismatch("US", "")', h.context), false);
+  await send({ type: 'UPDATE_SETTINGS', patch: { showLanguageCheck: false } });
+
+  // Timezone mismatch triggers warn ring when showTimeZone is on
+  h.localData.latestV4Info = { ...h.localData.latestV4Info, timezone: 'Pacific/Kiritimati' };
+  await send({ type: 'UPDATE_SETTINGS', patch: { showTimeZone: true } });
+  const tzWarnPlan = await planNow();
+  assert.equal(tzWarnPlan.ringLevel, 'warn', 'Timezone mismatch triggers warn ring when showTimeZone is on');
+  assert.equal(vm.runInContext('hasActiveTimezoneMismatch({ ip: "198.51.100.1", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }, null)', h.context), false);
+  assert.equal(vm.runInContext('zoneOffsetMinutes("UTC")', h.context), 0);
+  assert.equal(vm.runInContext('zoneOffsetMinutes("Invalid/Bad_Zone")', h.context), null);
+  await send({ type: 'UPDATE_SETTINGS', patch: { showTimeZone: false } });
+
+  // 9. v4Changed and v6Changed clear webrtcAuditState
+  await send({ type: 'WEBRTC_AUDIT_RESULT', exitIp: '198.51.100.10', status: 'leak', hasPublicLeak: true });
+  curV4 = '203.0.113.50';
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(h.sessionData.webrtcAuditState, null, 'v4Changed clears webrtcAuditState');
+
+  await send({ type: 'WEBRTC_AUDIT_RESULT', exitIp: '203.0.113.50', status: 'leak', hasPublicLeak: true });
+  curV6 = '2001:db8::99';
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(h.sessionData.webrtcAuditState, null, 'v6Changed clears webrtcAuditState');
+
+  h.teardown();
+});
+
+test('v1.4.0 Item 7 (Country Rules), Item 8 (RAM-only sessionHistory), Item 9 (latencyMs), & Item 13 (Connection Stability Timer)', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj,
+    blob: async () => ({ size: 32 })
+  });
+  let curV4 = '198.51.100.1';
+  let curCountry = { code: 'DE', name: 'Germany' };
+  let curV6 = null;
+  let forceOffline = false;
+
+  const h = createBackgroundHarness({
+    initialLocal: {
+      appSettings: {
+        enableFastDetection: false,
+        enableNotifications: true,
+        enableSessionHistory: true,
+        badgeMode: 'flag',
+        enableToolbarRing: true,
+        countryRuleMode: 'off',
+        countryRuleList: []
+      }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('chrome-extension://')) return body('png', true, 200);
+      if (forceOffline) throw new Error('offline');
+      if (url.startsWith('https://cloudflare.com/')) return body(`ip=${curV4}\nloc=${curCountry.code}\n`);
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: curV4 });
+      if (url.startsWith('https://ipv6.icanhazip.com')) return curV6 ? body(`${curV6}\n`) : body('', false, 500);
+      if (url.startsWith('https://ipwho.is/')) {
+        return body({
+          success: true,
+          country_code: curCountry.code,
+          country: curCountry.name,
+          city: 'City',
+          connection: { isp: 'TestISP', asn: 64500 },
+          timezone: { id: 'UTC' }
+        });
+      }
+      return body('', false, 500);
+    }
+  });
+  const send = (msg) => new Promise(resolve => h.listeners.message(msg, { id: 'leakhalo-test-id' }, resolve));
+
+  // 1. Settings validation for countryRuleMode & countryRuleList (dedupe, uppercase, drop pseudo, cap 100)
+  const manyCodes = Array.from({ length: 120 }, (_, i) => {
+    const a = String.fromCharCode(65 + Math.floor(i / 26));
+    const b = String.fromCharCode(65 + (i % 26));
+    return a + b;
+  });
+  const sanitizedMany = vm.runInContext(`sanitizeCountryRuleList(${JSON.stringify(['de', 'DE', 'xx', 'eu', '123', ...manyCodes])})`, h.context);
+  assert.equal(sanitizedMany.length, 100, 'countryRuleList capped cleanly at 100');
+  assert.ok(!sanitizedMany.includes('XX') && !sanitizedMany.includes('EU'), 'Pseudo codes rejected');
+  assert.equal(vm.runInContext('sanitizeCountryRuleList("not-array")', h.context), null);
+
+  // 2. First probe records latencyMs, connectionStableSince, and RAM-only sessionHistory (NEVER in localData)
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(typeof h.sessionData.lastLatencyMs, 'number');
+  assert.ok(h.sessionData.lastLatencyMs >= 1 && h.sessionData.lastLatencyMs <= 30000);
+  assert.equal(typeof h.sessionData.connectionStableSince, 'number');
+  const initialStableSince = h.sessionData.connectionStableSince;
+  assert.equal(h.sessionData.sessionHistory?.length, 1);
+  assert.equal(h.sessionData.sessionHistory[0].ip, '198.51.100.1');
+  assert.equal(h.sessionData.sessionHistory[0].countryCode, 'DE');
+  assert.equal(h.sessionData.sessionHistory[0].family, 'v4');
+  assert.equal('sessionHistory' in h.localData, false, 'sessionHistory must NEVER be written to chrome.storage.local');
+
+  // Unchanged probe keeps connectionStableSince and does not duplicate history
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(h.sessionData.connectionStableSince, initialStableSince, 'Unchanged route keeps stability timestamp');
+  assert.equal(h.sessionData.sessionHistory.length, 1, 'Unchanged IP+country does not duplicate history');
+
+  // 3. Country Rule Blocklist triggers alert, red '!' badge, red toolbar ring, and dedupes on repeated checks
+  const notifsBefore = h.notifications.length;
+  await send({ type: 'UPDATE_SETTINGS', patch: { countryRuleMode: 'block', countryRuleList: ['DE'] } });
+  const ruleNotifs = h.notifications.slice(notifsBefore).filter(n => n.id === 'leakhalo-country-rule');
+  assert.equal(ruleNotifs.length, 1, 'Blocklist match fires urgent country rule notification');
+  assert.match(ruleNotifs[0].title, /Blocked Country Detected/);
+  assert.equal(h.toolbar.badge, '!');
+  assert.equal(h.toolbar.color, '#dc2626');
+  assert.ok(h.toolbar.icon?.imageData, 'Red ring drawn on blocklist violation');
+
+  // Repeated check with same violation does NOT spam notifications
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(h.notifications.filter(n => n.id === 'leakhalo-country-rule').length, 1, 'Country rule alert deduped across ticks');
+
+  // Allowlist mode & text/off badge modes
+  await send({ type: 'UPDATE_SETTINGS', patch: { countryRuleMode: 'allow', countryRuleList: ['US', 'NL'] } });
+  assert.equal(h.notifications.filter(n => n.id === 'leakhalo-country-rule').length, 2, 'Mode transition to allowlist violation notifies');
+  assert.match(h.notifications.at(-1).title, /Outside Allowed Countries/);
+  await send({ type: 'UPDATE_SETTINGS', patch: { badgeMode: 'text' } });
+  assert.equal(h.toolbar.badge, 'DE');
+  assert.equal(h.toolbar.color, '#dc2626');
+  await send({ type: 'UPDATE_SETTINGS', patch: { badgeMode: 'off' } });
+  assert.equal(h.toolbar.badge, '!');
+  assert.equal(h.toolbar.color, '#dc2626');
+  await send({ type: 'UPDATE_SETTINGS', patch: { badgeMode: 'flag' } });
+
+  // Switch to allowed country US -> clears violation & resets connectionStableSince & appends history
+  curV4 = '198.51.100.2';
+  curCountry = { code: 'US', name: 'United States' };
+  await new Promise(r => setTimeout(r, 10));
+  await vm.runInContext('fetchAllBackgroundLocations(true)', h.context);
+  assert.equal(h.sessionData.lastCountryRuleAlertKey, '', 'Compliant country clears alert dedupe key');
+  assert.equal(h.sessionData.sessionHistory.length, 2);
+  assert.equal(h.sessionData.sessionHistory[0].countryCode, 'US');
+  assert.ok(h.sessionData.connectionStableSince >= initialStableSince, 'New IP updates connectionStableSince');
+
+  // Notifications muted still updates dedupe key without throwing
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableNotifications: false, countryRuleMode: 'block', countryRuleList: ['US'] } });
+  assert.equal(h.sessionData.lastCountryRuleAlertKey, 'block|US');
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableNotifications: true, countryRuleMode: 'off', countryRuleList: [] } });
+
+  // 4. Cap sessionHistory at 10 entries + CLEAR_SESSION_HISTORY + disabling enableSessionHistory deletes it immediately
+  for (let i = 3; i <= 14; i++) {
+    await vm.runInContext(`recordSessionHistoryEntry({ ip: "198.51.100.${i}", countryCode: "NL", country: "Netherlands" }, "v4", { enableSessionHistory: true })`, h.context);
+  }
+  assert.equal(h.sessionData.sessionHistory.length, 10, 'sessionHistory capped at 10 entries');
+  assert.equal(h.sessionData.sessionHistory[0].ip, '198.51.100.14', 'Newest entry is first');
+  // In-place upgrade when countryCode resolves for same top IP
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "198.51.100.99", countryCode: "", country: "" }, "v4", { enableSessionHistory: true })', h.context);
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "198.51.100.99", countryCode: "FR", country: "France" }, "v4", { enableSessionHistory: true })', h.context);
+  assert.equal(h.sessionData.sessionHistory[0].countryCode, 'FR');
+
+  const rClearHist = await send({ type: 'CLEAR_SESSION_HISTORY' });
+  assert.equal(rClearHist.status, 'ok');
+  assert.equal(h.sessionData.sessionHistory.length, 0);
+
+  // Turning enableSessionHistory false immediately deletes sessionHistory and stops recording
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "198.51.100.50", countryCode: "US", country: "United States" }, "v4", { enableSessionHistory: true })', h.context);
+  assert.equal(h.sessionData.sessionHistory.length, 1);
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableSessionHistory: false } });
+  assert.equal((h.sessionData.sessionHistory || []).length, 0, 'Disabling enableSessionHistory deletes sessionHistory immediately');
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "198.51.100.51", countryCode: "DE", country: "Germany" }, "v4", { enableSessionHistory: false })', h.context);
+  assert.equal((h.sessionData.sessionHistory || []).length, 0, 'Recording stops when enableSessionHistory is false');
+
+  // 5. Offline & onStartup clear stability timer & latencyMs
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableAutoRefresh: false } });
+  await h.listeners.startup();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(h.sessionData.connectionStableSince, null, 'onStartup clears connectionStableSince');
+  assert.equal(h.sessionData.lastLatencyMs, null, 'onStartup clears lastLatencyMs');
+  await send({ type: 'UPDATE_SETTINGS', patch: { enableAutoRefresh: true } });
+
+  // IPv6-only latency measurement
+  forceOffline = false;
+  curV6 = '2001:db8::44';
+  const v6Only = await vm.runInContext('getFastPublicIPv6()', h.context);
+  assert.equal(v6Only, '2001:db8::44');
+  assert.ok(vm.runInContext('lastMeasuredV6LatencyMs', h.context) >= 1);
+
+  // sanitizeLatencyMs edge cases
+  assert.equal(vm.runInContext('sanitizeLatencyMs(-5)', h.context), null);
+  assert.equal(vm.runInContext('sanitizeLatencyMs(0)', h.context), 1);
+  assert.equal(vm.runInContext('sanitizeLatencyMs(99999)', h.context), 30000);
+
+  // syncConnectionStability clears when offline or empty anchor
+  await vm.runInContext('persistSessionState({ connectionStableSince: Date.now(), stableAnchorKey: "x" })', h.context);
+  await vm.runInContext('syncConnectionStability(null, null, true, false, false)', h.context);
+  assert.equal(h.sessionData.connectionStableSince, null);
+  await vm.runInContext('persistSessionState({ connectionStableSince: Date.now(), stableAnchorKey: "x" })', h.context);
+  await vm.runInContext('syncConnectionStability(null, null, false, false, false)', h.context);
+  assert.equal(h.sessionData.connectionStableSince, null);
+
+  // When chrome.storage.session is absent, sessionHistory is NEVER written to chrome.storage.local
+  const origSession = h.chrome.storage.session;
+  h.chrome.storage.session = undefined;
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "198.51.100.77", countryCode: "US", country: "United States" }, "v4", { enableSessionHistory: true })', h.context);
+  await vm.runInContext('clearSessionHistoryStorage()', h.context);
+  assert.equal('sessionHistory' in h.localData, false, 'Without storage.session, sessionHistory must still NEVER be written to local');
+  h.chrome.storage.session = origSession;
+
+  // With session.remove present, clearSessionHistoryStorage removes the key
+  h.chrome.storage.session.remove = async (k) => { delete h.sessionData[k]; };
+  h.sessionData.sessionHistory = [{ ip: '198.51.100.1', countryCode: 'US', country: 'United States', family: 'v4', ts: Date.now() }];
+  await vm.runInContext('clearSessionHistoryStorage()', h.context);
+  assert.equal('sessionHistory' in h.sessionData, false);
+
+  h.teardown();
+});
+
+test('v1.4.0 QA regression: mid-probe enableSessionHistory disable / Country Rule update & applyPrivacyShieldNow .set()/.clear() rejection', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj,
+    blob: async () => ({ size: 32 })
+  });
+
+  // 1. Disabling enableSessionHistory & updating countryRuleMode mid-probe uses fresh settings (never resurrects history)
+  let releaseGeo;
+  const geoGate = new Promise(r => { releaseGeo = r; });
+  const hRace = createBackgroundHarness({
+    initialLocal: {
+      appSettings: {
+        enableFastDetection: false,
+        enableNotifications: true,
+        enableSessionHistory: true,
+        countryRuleMode: 'off',
+        countryRuleList: []
+      }
+    },
+    fetch: async (url) => {
+      if (url.startsWith('chrome-extension://')) return body('png', true, 200);
+      if (url.startsWith('https://cloudflare.com/')) return body('ip=203.0.113.70\nloc=DE\n');
+      if (url.startsWith('https://api.ipify.org')) return body({ ip: '203.0.113.70' });
+      if (url.startsWith('https://ipwho.is/')) {
+        await geoGate;
+        return body({ success: true, country_code: 'DE', country: 'Germany', city: 'Berlin', connection: { isp: 'TestISP', asn: 64500 }, timezone: { id: 'Europe/Berlin' } });
+      }
+      return body('', false, 500);
+    }
+  });
+  const sendRace = (msg) => new Promise(resolve => hRace.listeners.message(msg, { id: 'leakhalo-test-id' }, resolve));
+
+  const probeP = vm.runInContext('fetchAllBackgroundLocations(true)', hRace.context);
+  await new Promise(r => setTimeout(r, 30));
+  // User disables session history AND enables DE blocklist while the probe is mid-flight
+  await sendRace({
+    type: 'UPDATE_SETTINGS',
+    patch: { enableSessionHistory: false, countryRuleMode: 'block', countryRuleList: ['DE'] }
+  });
+  releaseGeo();
+  await probeP;
+
+  assert.equal((hRace.sessionData.sessionHistory || []).length, 0, 'Mid-probe disable prevents resurrecting sessionHistory');
+  assert.ok(hRace.notifications.some(n => n.id === 'leakhalo-country-rule'), 'Mid-probe Country Rule update evaluated with fresh settings');
+
+  // Direct stale-settings call to recordSessionHistoryEntry still respects fresh appSettings inside historyChain
+  await vm.runInContext('recordSessionHistoryEntry({ ip: "203.0.113.71", countryCode: "FR", country: "France" }, "v4", { enableSessionHistory: true })', hRace.context);
+  assert.equal((hRace.sessionData.sessionHistory || []).length, 0, 'Inner historyChain check blocks stale settings write');
+  hRace.teardown();
+
+  // 2. applyPrivacyShieldNow still reads and persists webRtcPolicyState even when .set() or .clear() throws
+  const hPriv = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false, enableAntiLeakShield: true, antiLeakPolicy: 'disable_non_proxied_udp' }
+    },
+    initialSession: {
+      webrtcAuditState: { exitIp: '198.51.100.1', status: 'leak', hasPublicLeak: true }
+    }
+  });
+  let setThrows = true;
+  let clearThrows = true;
+  hPriv.chrome.privacy.network.webRTCIPHandlingPolicy.set = async () => {
+    if (setThrows) throw new Error('controlled_by_other_extensions');
+  };
+  hPriv.chrome.privacy.network.webRTCIPHandlingPolicy.clear = async () => {
+    if (clearThrows) throw new Error('not_controllable');
+  };
+  hPriv.chrome.privacy.network.webRTCIPHandlingPolicy.get = async () => ({
+    value: 'disable_non_proxied_udp',
+    levelOfControl: 'controlled_by_other_extensions'
+  });
+
+  const effOn = await vm.runInContext('applyPrivacyShield()', hPriv.context);
+  assert.equal(effOn, false);
+  assert.equal(hPriv.localData.webRtcPolicyState?.value, 'disable_non_proxied_udp', 'webRtcPolicyState.value persisted even when .set() rejected');
+  assert.equal(hPriv.localData.webRtcPolicyState?.levelOfControl, 'controlled_by_other_extensions', 'webRtcPolicyState.levelOfControl persisted even when .set() rejected');
+  assert.equal(hPriv.sessionData.webrtcAuditState, null, 'External strict policy still clears stale webrtcAuditState');
+
+  // Also when enableAntiLeakShield is false and .clear() rejects
+  hPriv.localData.appSettings = { ...hPriv.localData.appSettings, enableAntiLeakShield: false };
+  hPriv.localData.webRtcPolicyState = null;
+  await vm.runInContext('applyPrivacyShield()', hPriv.context);
+  assert.equal(hPriv.localData.webRtcPolicyState?.value, 'disable_non_proxied_udp', 'webRtcPolicyState.value persisted even when .clear() rejected');
+  assert.equal(hPriv.localData.webRtcPolicyState?.levelOfControl, 'controlled_by_other_extensions', 'webRtcPolicyState.levelOfControl persisted even when .clear() rejected');
+
+  hPriv.teardown();
+});
+
 if (require.main === module) {
   run().then(r => process.exit(r.failed > 0 ? 1 : 0));
 }
