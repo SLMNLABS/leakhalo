@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1 (2026-12-19)
+- Replaced `ipv4.seeip.org` / `ipv6.seeip.org` (missing CORS headers and frequent TLS timeouts) with `https://ipv4.geojs.io/v1/ip` and `https://ipv6.geojs.io/v1/ip` (`CORS: *`).
+- Multi-backbone IP & watcher resilience: added `ipv4.lafibre.info/ip.php` / `ipv6.lafibre.info/ip.php` (`Scaleway AS12876`) and `stat.ripe.net/data/whats-my-ip/data.json` (`RIPE NCC AS3333`) to IP discovery and `internetReachable()`; reordered `WATCHER_FALLBACK_URLS` to prioritize IPv4-only reserves (`lafibre.info` → `ident.me` → `geojs.io` → `stat.ripe.net`) with `RIPE_V6_ONLY` dual-stack handling.
+- Added `https://api.ipquery.io/{ip}?format=json` (`OVH AS16276`) as the P4 GeoIP fallback with `Mobile` / `VPN / Relay` (including `is_tor`) / `Datacenter` classification and `429` cooldown support.
+- Raised non-primary reserve and watcher fallback timeouts to `3000 ms` (`FALLBACK_FETCH_TIMEOUT_MS = 3000`; primary endpoints remain `2000 ms`), trimmed `parseWatcherTrace()` JSON candidates, and synced `manifest.json` CSP (`17` HTTPS `connect-src` origins, zero new permissions), `privacy.html`, and `PRIVACY.md` (dated `2026-12-18`).
+- Verified: 50/50 static checks, runtime smoke tests, 56/56 runtime suites, 99.88% server V8 line coverage, live Globalping Russia eyeball-ISP audit, and 38/38 Windows Chromium E2E tests (36/36 mocked + 2/2 live including all 17 `connect-src` CORS checks).
+
 ## 1.4.0 (2026-12-18)
 - LeakHalo Security Ring: high-contrast amber and red ring indicators around the toolbar country flag when active checks detect warnings or Country Rules violations, plus a `!` badge for rule alerts.
 - Country Rules (Allowlist / Blocklist): optional country alerts (off by default) with a clear popup banner, toolbar ring/badge, and distinct notification.

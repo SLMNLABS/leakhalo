@@ -4,7 +4,7 @@
   "short_name": "LeakHalo",
   "author": "SLMN LABS",
   "homepage_url": "https://slmnlabs.github.io/leakhalo/",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "__MSG_extDescription__",
   "default_locale": "en",
   "permissions": [
@@ -38,7 +38,7 @@
     "128": "assets/icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://cloudflare.com https://ipv4.icanhazip.com https://ipv6.icanhazip.com https://api.ipify.org https://api6.ipify.org https://checkip.amazonaws.com https://ipwho.is https://get.geojs.io https://ipinfo.io https://v4.ident.me https://v6.ident.me https://ipv4.seeip.org https://ipv6.seeip.org"
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://cloudflare.com https://ipv4.icanhazip.com https://ipv6.icanhazip.com https://api.ipify.org https://api6.ipify.org https://checkip.amazonaws.com https://ipwho.is https://get.geojs.io https://ipinfo.io https://v4.ident.me https://v6.ident.me https://ipv4.geojs.io https://ipv6.geojs.io https://stat.ripe.net https://ipv4.lafibre.info https://ipv6.lafibre.info https://api.ipquery.io"
   },
   "minimum_chrome_version": "120"
 }

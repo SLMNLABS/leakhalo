@@ -1,6 +1,6 @@
 // End-to-end test: loads the unpacked extension into real Chromium and drives it through network
 // scenarios served by a local HTTPS stand-in for every provider (Cloudflare, icanhazip, ipify,
-// Amazon, ipwho.is, GeoJS, ipinfo). Nothing is mocked inside the extension: the service worker,
+// ident.me, LaFibre, GeoJS, RIPEstat, Amazon, ipwho.is, ipinfo, IPQuery). Nothing is mocked inside the extension: the service worker,
 // popup, options page, chrome.action, chrome.notifications and chrome.privacy are the real ones.
 // Welcome compatibility checks separately simulate unavailable action UI APIs in that page.
 //
@@ -9,7 +9,7 @@
 //
 // Needs playwright-core and a Chromium build (the halo film's node_modules has both):
 //   PLAYWRIGHT_MODULE, BROWSER_EXECUTABLE override the defaults. Screenshots go to test/e2e-output/.
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), https = require('node:https');
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), http = require('node:http'), https = require('node:https'), tls = require('node:tls');
 const { execFileSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 const req = m => { try { return require(m); } catch { return require(path.join(ROOT, 'marketing/halo-film/node_modules', m)); } };
@@ -39,7 +39,7 @@ const net = {
   hang: new Set(),   // hosts that never answer
   log: []
 };
-const HOSTS = ['cloudflare.com', 'ipv4.icanhazip.com', 'ipv6.icanhazip.com', 'api.ipify.org', 'api6.ipify.org', 'v4.ident.me', 'v6.ident.me', 'ipv4.seeip.org', 'ipv6.seeip.org', 'checkip.amazonaws.com', 'ipwho.is', 'get.geojs.io', 'ipinfo.io'];
+const HOSTS = ['cloudflare.com', 'ipv4.icanhazip.com', 'ipv6.icanhazip.com', 'api.ipify.org', 'api6.ipify.org', 'v4.ident.me', 'v6.ident.me', 'ipv4.lafibre.info', 'ipv6.lafibre.info', 'ipv4.geojs.io', 'ipv6.geojs.io', 'stat.ripe.net', 'checkip.amazonaws.com', 'ipwho.is', 'get.geojs.io', 'ipinfo.io', 'api.ipquery.io'];
 
 function startServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leakhalo-e2e-'));
@@ -58,17 +58,29 @@ function startServer() {
       case 'ipv4.icanhazip.com': return send(200, net.edge + '\n');
       case 'api.ipify.org': return send(200, JSON.stringify({ ip: net.indep }), 'application/json');
       case 'v4.ident.me':
-      case 'ipv4.seeip.org':
       case 'checkip.amazonaws.com': return send(200, net.indep + '\n');
+      case 'ipv4.geojs.io': return url.pathname === '/v1/ip' ? send(200, net.indep + '\n') : send(404, 'not found');
+      case 'ipv4.lafibre.info': return url.pathname === '/ip.php' ? send(200, net.indep + '\n') : send(404, 'not found');
+      case 'stat.ripe.net': return url.pathname === '/data/whats-my-ip/data.json' ? send(200, JSON.stringify({ status: 'ok', data: { ip: net.indep } }), 'application/json') : send(404, 'not found');
       // Without IPv6 the connection fails, as on a real IPv4-only network. (Answering 503 would
       // instead trigger Chrome's throttling of extension requests that keep getting server errors.)
       case 'api6.ipify.org': return net.v6 ? send(200, JSON.stringify({ ip: net.v6 }), 'application/json') : rq.socket.destroy();
       case 'ipv6.icanhazip.com':
-      case 'v6.ident.me':
-      case 'ipv6.seeip.org': return net.v6 ? send(200, net.v6 + '\n') : rq.socket.destroy();
+      case 'v6.ident.me': return net.v6 ? send(200, net.v6 + '\n') : rq.socket.destroy();
+      case 'ipv6.lafibre.info': return net.v6 ? (url.pathname === '/ip.php' ? send(200, net.v6 + '\n') : send(404, 'not found')) : rq.socket.destroy();
+      case 'ipv6.geojs.io': return net.v6 ? (url.pathname === '/v1/ip' ? send(200, net.v6 + '\n') : send(404, 'not found')) : rq.socket.destroy();
       case 'ipwho.is': {
         const ip = decodeURIComponent(url.pathname.slice(1)), g = GEO[ip];
         return send(200, JSON.stringify(g ? { success: true, ip, ...g, timezone: { id: TZ[g?.country_code] || 'UTC' }, latitude: 1, longitude: 1 } : { success: false }), 'application/json');
+      }
+      case 'api.ipquery.io': {
+        const ip = decodeURIComponent(url.pathname.slice(1)), g = GEO[ip];
+        return send(200, JSON.stringify(g ? {
+          ip,
+          location: { country_code: g.country_code, country: g.country, city: g.city, state: g.region, timezone: TZ[g.country_code] || 'UTC', latitude: 1, longitude: 1 },
+          isp: { isp: g.connection.isp, org: g.connection.isp, asn: `AS${g.connection.asn}` },
+          risk: { is_mobile: false, is_vpn: false, is_proxy: false, is_datacenter: false }
+        } : {}), 'application/json');
       }
       default: return send(503, 'unused');
     }
@@ -462,7 +474,7 @@ async function launch({ mocked, port }) {
   });
 
   await check('Geolocation that never answers: no permanent "Locating..."', async () => {
-    net.hang.add('ipwho.is');
+    ['ipwho.is', 'get.geojs.io', 'ipinfo.io', 'api.ipquery.io'].forEach(h => net.hang.add(h));
     net.edge = PSIP; net.loc = ''; net.indep = PSIP; // no country from Cloudflare either
     await probe();
     const s = await waitFor(async () => { const x = await popupState(popup); return x.ip === PSIP && !/^Locating/.test(x.country) && x; }, 40_000, 'placeholder to resolve');
@@ -470,7 +482,7 @@ async function launch({ mocked, port }) {
     net.hang.clear();
   });
   await check('Your network: every geolocation service filtered — popup shows the country Cloudflare reports', async () => {
-    ['ipwho.is', 'get.geojs.io', 'ipinfo.io'].forEach(h => net.hang.add(h));
+    ['ipwho.is', 'get.geojs.io', 'ipinfo.io', 'api.ipquery.io'].forEach(h => net.hang.add(h));
     net.edge = IR; net.loc = 'IR'; net.indep = IR;
     await probe();
     const s = await waitFor(async () => { const x = await popupState(popup); return x.ip === IR && !/^Locating/.test(x.country) && x; }, 30_000, 'country');
@@ -585,7 +597,7 @@ async function launch({ mocked, port }) {
     console.log(`      toolbar updated ${((Date.now() - t0) / 1000).toFixed(1)} s after the change (alarm disabled)`);
   });
   await check('Every IP provider failing for a few seconds (a VPN switching) keeps the flag instead of ERR', async () => {
-    const providers = ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'v4.ident.me', 'ipv4.seeip.org', 'checkip.amazonaws.com'];
+    const providers = ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'ipv4.lafibre.info', 'stat.ripe.net', 'v4.ident.me', 'ipv4.geojs.io', 'checkip.amazonaws.com'];
     providers.forEach(h => net.down.add(h));
     await bg(() => fetchAllBackgroundLocations(true));
     const until = Date.now() + 5_000;
@@ -727,7 +739,7 @@ async function launch({ mocked, port }) {
       assert(noMap.city === 'Tehran' && noMap.mapHref === null, JSON.stringify(noMap));
       await settings({ showMap: true });
       // Providers answer with errors: the shown result is marked as last known.
-      for (const h of ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'v4.ident.me', 'ipv4.seeip.org', 'checkip.amazonaws.com', 'api6.ipify.org', 'ipv6.icanhazip.com', 'v6.ident.me', 'ipv6.seeip.org']) net.down.add(h);
+      for (const h of ['cloudflare.com', 'ipv4.icanhazip.com', 'api.ipify.org', 'ipv4.lafibre.info', 'stat.ripe.net', 'v4.ident.me', 'ipv4.geojs.io', 'checkip.amazonaws.com', 'api6.ipify.org', 'ipv6.icanhazip.com', 'ipv6.lafibre.info', 'v6.ident.me', 'ipv6.geojs.io']) net.down.add(h);
       await probe();
       const stale = await waitFor(async () => { const x = await ui(); return x.tag === 'Last known' && x; }, 25_000, 'last known tag');
       assert(stale.country === 'Iran', JSON.stringify(stale));
@@ -791,8 +803,10 @@ async function launch({ mocked, port }) {
     console.log('\nLive run against the real providers\n');
     const live = await launch({ mocked: false });
     const lbg = (fn, arg) => live.sw.evaluate(fn, arg);
+    let liveHasV6 = false;
     await check('Live: real providers answer and the popup shows a located public IP', async () => {
       const s = await waitFor(async () => { const r = await lbg(() => chrome.storage.local.get(['latestV4Info', 'latestV6Info', 'routeDivergence', 'probeError'])); return (r.latestV4Info?.countryCode || r.latestV6Info?.countryCode) && r; }, 45_000, 'live result');
+      liveHasV6 = !!s.latestV6Info?.ip;
       const page = await live.context.newPage();
       await page.goto(`chrome-extension://${live.id}/popup/popup.html`);
       await page.waitForSelector('#content', { state: 'visible', timeout: 15_000 });
@@ -800,6 +814,97 @@ async function launch({ mocked, port }) {
       await page.screenshot({ path: path.join(OUT, '09-live.png'), fullPage: true });
       console.log(`      live: IPv4 ${s.latestV4Info?.ip || '-'} (${s.latestV4Info?.country || '-'}, ${s.latestV4Info?.isp || '-'}), IPv6 ${s.latestV6Info?.ip || 'none'}, divergence ${s.routeDivergence ? 'yes' : 'no'}`);
       assert(!s.probeError, 'probe error on live network');
+    });
+    await check('Live CORS: every manifest connect-src origin returns Access-Control-Allow-Origin on HTTP 200', async () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+      const csp = manifest.content_security_policy.extension_pages;
+      const connectMatch = csp.match(/connect-src\s+([^;]+)/i);
+      assert(connectMatch, 'manifest.json CSP missing connect-src');
+      const origins = connectMatch[1].trim().split(/\s+/).filter(t => t.startsWith('https://'));
+      const paths = {
+        'https://cloudflare.com': '/cdn-cgi/trace',
+        'https://ipv4.icanhazip.com': '/',
+        'https://ipv6.icanhazip.com': '/',
+        'https://api.ipify.org': '/?format=json',
+        'https://api6.ipify.org': '/?format=json',
+        'https://v4.ident.me': '/',
+        'https://v6.ident.me': '/',
+        'https://ipv4.lafibre.info': '/ip.php',
+        'https://ipv6.lafibre.info': '/ip.php',
+        'https://ipv4.geojs.io': '/v1/ip',
+        'https://ipv6.geojs.io': '/v1/ip',
+        'https://stat.ripe.net': '/data/whats-my-ip/data.json',
+        'https://checkip.amazonaws.com': '/',
+        'https://ipwho.is': '/1.1.1.1',
+        'https://get.geojs.io': '/v1/ip/geo/1.1.1.1.json',
+        'https://ipinfo.io': '/1.1.1.1/json',
+        'https://api.ipquery.io': '/1.1.1.1?format=json'
+      };
+      const v6OnlyOrigins = new Set(['https://ipv6.icanhazip.com', 'https://api6.ipify.org', 'https://v6.ident.me', 'https://ipv6.lafibre.info', 'https://ipv6.geojs.io']);
+      const extOrigin = `chrome-extension://${live.id}`;
+      const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || '';
+      const probeCors = (origin) => new Promise((resolve, reject) => {
+        const target = new URL(origin + (paths[origin] || '/'));
+        const finishReq = (socket) => {
+          const reqOpts = {
+            hostname: target.hostname,
+            port: Number(target.port) || 443,
+            path: target.pathname + target.search,
+            method: 'GET',
+            headers: { Origin: extOrigin, 'User-Agent': 'LeakHalo-E2E-CORS-Check' },
+            timeout: 8_000,
+            ...(socket ? { createConnection: () => tls.connect({ socket, servername: target.hostname }) } : {})
+          };
+          const rq = https.request(reqOpts, (rs) => {
+            rs.resume();
+            resolve({ status: rs.statusCode, acao: rs.headers['access-control-allow-origin'] || '' });
+          });
+          rq.on('timeout', () => rq.destroy(new Error('timeout')));
+          rq.on('error', reject);
+          rq.end();
+        };
+        if (!proxyUrl) return finishReq(null);
+        const p = new URL(proxyUrl);
+        const tunnel = http.request({
+          hostname: p.hostname,
+          port: Number(p.port) || 80,
+          method: 'CONNECT',
+          path: `${target.hostname}:${Number(target.port) || 443}`,
+          timeout: 8_000
+        });
+        tunnel.on('connect', (rs, socket) => {
+          if (rs.statusCode !== 200) { socket.destroy(); return reject(new Error(`proxy CONNECT ${rs.statusCode}`)); }
+          finishReq(socket);
+        });
+        tunnel.on('timeout', () => tunnel.destroy(new Error('proxy timeout')));
+        tunnel.on('error', reject);
+        tunnel.end();
+      });
+      const failures = [];
+      let verified = 0;
+      for (const origin of origins) {
+        try {
+          const { status, acao } = await probeCors(origin);
+          if (status !== 200) {
+            failures.push(`${origin}: expected HTTP 200, got ${status}`);
+            continue;
+          }
+          if (acao !== '*' && acao !== extOrigin) {
+            failures.push(`${origin}: missing/invalid Access-Control-Allow-Origin (${JSON.stringify(acao)})`);
+            continue;
+          }
+          verified++;
+          console.log(`      CORS OK: ${origin}${paths[origin] || '/'} -> ${status}, ACAO=${acao}`);
+        } catch (err) {
+          if (v6OnlyOrigins.has(origin) && !liveHasV6) {
+            console.log(`      CORS SKIP (no IPv6 route): ${origin} (${err.message})`);
+            continue;
+          }
+          failures.push(`${origin}: ${err.message}`);
+        }
+      }
+      assert(!failures.length, `CORS verification failed:\n${failures.join('\n')}`);
+      assert(verified >= origins.length - (liveHasV6 ? 0 : v6OnlyOrigins.size), `Expected all reachable connect-src origins verified (got ${verified}/${origins.length})`);
     });
     await live.context.close();
   }

@@ -312,6 +312,10 @@ kex=X25519
     const csp = manifest.content_security_policy.extension_pages;
     assert(!csp.includes('https://www.cloudflare.com'), 'Unused www.cloudflare.com must stay removed from CSP');
     assert(!csp.includes('api.seeip.org'), 'Stale api.seeip.org must never return to CSP');
+    assert(!csp.includes('seeip.org'), 'No-CORS seeip.org endpoints must stay removed from CSP');
+    for (const requiredOrigin of ['https://ipv4.geojs.io', 'https://ipv6.geojs.io', 'https://stat.ripe.net', 'https://ipv4.lafibre.info', 'https://ipv6.lafibre.info', 'https://api.ipquery.io']) {
+      assert(csp.includes(requiredOrigin), `Manifest CSP connect-src missing ${requiredOrigin}`);
+    }
     assert(!bgCode.includes("method: 'HEAD'"), 'Notification flag check must not use HEAD on chrome-extension:// URLs');
     const origins = new Set((bgCode.match(/https:\/\/[a-z0-9.-]+/gi) || []).map(u => u.toLowerCase()));
     origins.delete('https://slmnlabs.github.io');
@@ -487,13 +491,15 @@ kex=X25519
     assert(fs.existsSync(path.join(ROOT, 'assets/brand/wordmark-dark.png')), 'missing dark wordmark');
   });
 
-  test('Privacy docs, sidebar copy, and v1.4.0 URL/privacy unification match spec', () => {
+  test('Privacy docs, sidebar copy, and v1.4.1 URL/privacy/CORS unification match spec', () => {
     const privacyHtml = fs.readFileSync(path.join(ROOT, 'privacy.html'), 'utf8');
     const privacyMd = fs.readFileSync(path.join(ROOT, 'PRIVACY.md'), 'utf8');
     const popupCss = fs.readFileSync(path.join(ROOT, 'popup/popup.css'), 'utf8');
     const storeListingPath = path.join(ROOT, 'STORE_LISTING.md');
     const projectStatePath = path.join(ROOT, 'PROJECT_STATE.md');
-    assert.strictEqual(manifest.version, '1.4.0', 'manifest.json version must be 1.4.0');
+    assert.strictEqual(manifest.version, '1.4.1', 'manifest.json version must be 1.4.1');
+    assert(!JSON.stringify(manifest).toLowerCase().includes('seeip.org'), 'seeip.org must not appear in manifest.json');
+    assert(!bgCode.toLowerCase().includes('seeip.org'), 'seeip.org must not appear in background.js');
     assert.strictEqual(manifest.homepage_url, 'https://slmnlabs.github.io/leakhalo/', 'manifest homepage_url must use slmnlabs.github.io');
     assert(bgCode.includes('https://slmnlabs.github.io/leakhalo/bye.html'), 'uninstall URL must use slmnlabs.github.io');
     assert(!bgCode.includes('slmn-labs.github.io'), 'legacy slmn-labs.github.io must not remain in background.js');
@@ -501,11 +507,16 @@ kex=X25519
       assert(!doc.includes('www.cloudflare.com'), `${name} must not mention unused www.cloudflare.com`);
       assert(!doc.includes('slmn-labs.github.io'), `${name} must not reference legacy slmn-labs.github.io`);
       assert(doc.includes('slmnlabs.github.io'), `${name} must reference slmnlabs.github.io`);
-      assert(!/GeoJS,\s*SeeIP/i.test(doc), `${name} must not list SeeIP as a geolocation provider`);
-      assert(!doc.includes('api.seeip.org'), `${name} must not mention api.seeip.org`);
+      assert(!doc.toLowerCase().includes('seeip.org'), `${name} must not mention seeip.org`);
+      assert(doc.includes('2026-12-18'), `${name} must carry 2026-12-18 updated date`);
+      assert(doc.includes('ipv4.geojs.io') && doc.includes('ipv6.geojs.io') && doc.includes('stat.ripe.net') && doc.includes('RIPEstat') &&
+        doc.includes('ipv4.lafibre.info') && doc.includes('ipv6.lafibre.info') && doc.includes('LaFibre') &&
+        doc.includes('api.ipquery.io') && doc.includes('IPQuery'),
+        `${name} must disclose GeoJS, RIPEstat, LaFibre, and IPQuery endpoints`);
       assert(doc.includes('icanhazip') && doc.includes('geoMemoryCache') && doc.includes('altSeen') && doc.includes('sessionHistory'),
         `${name} must disclose icanhazip, geoMemoryCache, altSeen, and RAM-only sessionHistory`);
-      assert(/Instant change detection[\s\S]*icanhazip/i.test(doc), `${name} must mention icanhazip in Instant change detection`);
+      assert(/Instant change detection[\s\S]*icanhazip[\s\S]*RIPEstat[\s\S]*LaFibre[\s\S]*GeoJS/i.test(doc),
+        `${name} must mention icanhazip, RIPEstat, LaFibre, and GeoJS in Instant change detection`);
     }
     if (fs.existsSync(storeListingPath)) {
       const storeListing = fs.readFileSync(storeListingPath, 'utf8');

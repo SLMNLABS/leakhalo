@@ -28,6 +28,7 @@ const LOCAL_CHECKED_SYNC_MS = 60_000;
 let WATCHER_COOLDOWN_SHORT_MS = 15 * 60_000;
 let WATCHER_COOLDOWN_LONG_MS = 60 * 60_000;
 let IPV4_HEDGE_MS = 500;
+const FALLBACK_FETCH_TIMEOUT_MS = 3000;
 let GEO_HEDGE_MS = 500;
 let V6_REST_AFTER_MISSES = 3;
 let V6_REST_INTERVAL_MS = 4 * 60_000;
@@ -1042,7 +1043,7 @@ function isValidIPv6(ip) {
 
 // IPv4 is discovered from two independent vantage points at once:
 //   edge        – Cloudflare's network (trace endpoint, then icanhazip, which Cloudflare operates)
-//   independent – ipify, then ident.me, SeeIP, and Amazon's checkip
+//   independent – ipify, then LaFibre (Scaleway), RIPEstat (RIPE NCC), ident.me, GeoJS, and Amazon's checkip
 // Proxies, VPN rules and provider routing can send some destinations through another public IP,
 // so the two may legitimately see different public IPs. The displayed IP always comes from the
 // edge group (falling back to the independent group), so the answer never depends on which
@@ -1082,7 +1083,7 @@ function firstIPv4(sources, hedgeMs = IPV4_HEDGE_MS) {
         finish({ origin: item.origin, result });
       }).catch((err) => {
         inFlight--;
-        if (!settled && err?.code !== 'CF_V6_ONLY' && !controller.signal.aborted) {
+        if (!settled && err?.code !== 'CF_V6_ONLY' && err?.code !== 'RIPE_V6_ONLY' && !controller.signal.aborted) {
           failedOrigins.add(item.origin);
         }
         if (!settled) {
@@ -1103,9 +1104,9 @@ async function probePublicIPv4(isManual = false) {
     clearNetworkCooldowns();
   }
   const buster = `_t=${Date.now()}`;
-  const plain = (url, source) => (signal) => {
+  const plain = (url, source, timeoutMs = 2000) => (signal) => {
     const t0 = nowPerfMs();
-    return fetchWithTimeout(url, { signal }, 2000).then(async (res) => {
+    return fetchWithTimeout(url, { signal }, timeoutMs).then(async (res) => {
       if (!res.ok) throw new Error();
       const ip = ((await res.text()) || '').trim();
       if (isValidIPv4(ip)) return { ip, countryCode: '', source, latencyMs: sanitizeLatencyMs(nowPerfMs() - t0) };
@@ -1145,6 +1146,21 @@ async function probePublicIPv4(isManual = false) {
       throw new Error();
     });
   };
+  const ripeStat = (timeoutMs) => (signal) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://stat.ripe.net/data/whats-my-ip/data.json?${buster}`, { signal }, timeoutMs).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      const ip = typeof data?.data?.ip === 'string' ? data.data.ip.trim() : '';
+      if (isValidIPv4(ip)) return { ip, countryCode: '', source: 'RIPEstat', latencyMs: sanitizeLatencyMs(nowPerfMs() - t0) };
+      if (isValidIPv6(ip)) {
+        const err = new Error('RIPEstat IPv6 response');
+        err.code = 'RIPE_V6_ONLY';
+        throw err;
+      }
+      throw new Error();
+    });
+  };
 
   const edgeSources = [];
   if (Date.now() >= cfTraceV6Until) {
@@ -1154,9 +1170,11 @@ async function probePublicIPv4(isManual = false) {
 
   const independentSources = [
     { origin: 'https://api.ipify.org', run: ipify },
-    { origin: 'https://v4.ident.me', run: plain(`https://v4.ident.me?${buster}`, 'ident.me') },
-    { origin: 'https://ipv4.seeip.org', run: plain(`https://ipv4.seeip.org?${buster}`, 'seeip') },
-    { origin: 'https://checkip.amazonaws.com', run: plain(`https://checkip.amazonaws.com?${buster}`, 'Amazon') }
+    { origin: 'https://ipv4.lafibre.info', run: plain(`https://ipv4.lafibre.info/ip.php?${buster}`, 'lafibre', FALLBACK_FETCH_TIMEOUT_MS) },
+    { origin: 'https://stat.ripe.net', run: ripeStat(FALLBACK_FETCH_TIMEOUT_MS) },
+    { origin: 'https://v4.ident.me', run: plain(`https://v4.ident.me?${buster}`, 'ident.me', FALLBACK_FETCH_TIMEOUT_MS) },
+    { origin: 'https://ipv4.geojs.io', run: plain(`https://ipv4.geojs.io/v1/ip?${buster}`, 'GeoJS', FALLBACK_FETCH_TIMEOUT_MS) },
+    { origin: 'https://checkip.amazonaws.com', run: plain(`https://checkip.amazonaws.com?${buster}`, 'Amazon', FALLBACK_FETCH_TIMEOUT_MS) }
   ];
 
   const [edge, independent] = await Promise.all([
@@ -1376,9 +1394,18 @@ function getFastPublicIPv6() {
       throw new Error();
     });
   };
-  const seeIp = (timeoutMs) => {
+  const lafibreV6 = (timeoutMs) => {
     const t0 = nowPerfMs();
-    return fetchWithTimeout(`https://ipv6.seeip.org?${buster}`, {}, timeoutMs).then(async (res) => {
+    return fetchWithTimeout(`https://ipv6.lafibre.info/ip.php?${buster}`, {}, timeoutMs).then(async (res) => {
+      if (!res.ok) throw new Error();
+      const text = await res.text();
+      if (isValidIPv6(text?.trim())) return recordV6(text, t0);
+      throw new Error();
+    });
+  };
+  const geoJsV6 = (timeoutMs) => {
+    const t0 = nowPerfMs();
+    return fetchWithTimeout(`https://ipv6.geojs.io/v1/ip?${buster}`, {}, timeoutMs).then(async (res) => {
       if (!res.ok) throw new Error();
       const text = await res.text();
       if (isValidIPv6(text?.trim())) return recordV6(text, t0);
@@ -1394,8 +1421,9 @@ function getFastPublicIPv6() {
       const remainingMs = Math.max(300, IPV6_TIMEOUT_MS - (Date.now() - started));
       backup = Promise.any([
         ipify(remainingMs),
+        lafibreV6(remainingMs),
         identMe(remainingMs),
-        seeIp(remainingMs)
+        geoJsV6(remainingMs)
       ])
         .then(ip => { if (!primaryDone || !primaryIp) finish(ip); return ip; })
         .catch(() => { if (primaryDone) finish(primaryIp); return null; });
@@ -1627,6 +1655,35 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
     };
   };
 
+  const tryIpquery = async () => {
+    if (timeLeft(3000) <= 0) throw new Error('Timeout');
+    const res = await fetchWithTimeout(`https://api.ipquery.io/${ip}?format=json`, { signal: hedgeSignal }, timeLeft(3000));
+    if (!res.ok) throw new Error('ipquery failed');
+    const data = await res.json();
+    if (!data || (!data.location?.country_code && !data.location?.country && !data.isp?.org && !data.isp?.isp)) {
+      throw new Error('ipquery invalid');
+    }
+    const countryCode = normalizeCountryCode(data.location?.country_code) || normalizeCountryCode(initialCountryCode);
+    const countryName = getFullCountryName(countryCode, data.location?.country || '');
+    const ispStr = data.isp?.isp || data.isp?.org || 'N/A';
+    const asnStr = normalizeAsn(data.isp?.asn, data.isp?.org) || 'N/A';
+    const connType = classifyConnectionType({
+      isp: ispStr,
+      org: data.isp?.org,
+      asn: asnStr,
+      isVpn: data.risk?.is_vpn,
+      isProxy: data.risk?.is_proxy || data.risk?.is_tor,
+      isMobile: data.risk?.is_mobile,
+      isHosting: data.risk?.is_datacenter
+    });
+    return {
+      ip, country: countryName, countryCode,
+      city: cleanPlace(data.location?.city), region: cleanPlace(data.location?.state),
+      isp: ispStr, asn: asnStr, timezone: data.location?.timezone || 'N/A',
+      connectionType: connType, ...normalizeLatLon(data.location?.latitude, data.location?.longitude), updatedAt: Date.now()
+    };
+  };
+
   return new Promise((resolve) => {
     let resolved = false;
     let pendingCount = 0;
@@ -1642,12 +1699,27 @@ async function fetchGeoLocation(ip, initialCountryCode = '', deadline = Infinity
 
     let p2Started = false;
     let p3Started = false;
+    let p4Started = false;
+
+    const startP4 = () => {
+      if (p4Started || resolved) return;
+      p4Started = true;
+      pendingCount++;
+      tryIpquery().then(finish).catch(() => {
+        pendingCount--;
+        if (pendingCount <= 0) finish(null);
+      });
+    };
 
     const startP3 = () => {
       if (p3Started || resolved) return;
       p3Started = true;
       pendingCount++;
+      const timerP4 = setTimeout(startP4, GEO_HEDGE_MS);
+      timers.push(timerP4);
       tryIpinfo().then(finish).catch(() => {
+        clearTimeout(timerP4);
+        startP4();
         pendingCount--;
         if (pendingCount <= 0) finish(null);
       });
@@ -1723,7 +1795,13 @@ async function internetReachable() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3_000);
   const ping = (url) => fetch(url, { mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal });
-  const urls = ['https://cloudflare.com/cdn-cgi/trace', 'https://api.ipify.org/', 'https://checkip.amazonaws.com/'];
+  const urls = [
+    'https://cloudflare.com/cdn-cgi/trace',
+    'https://api.ipify.org/',
+    'https://checkip.amazonaws.com/',
+    'https://stat.ripe.net/data/whats-my-ip/data.json',
+    'https://ipv4.lafibre.info/ip.php'
+  ];
   try {
     await Promise.any(urls.map(ping));
     return true;
@@ -2224,8 +2302,10 @@ async function applyPrivacyShieldNow() {
 const WATCHER_CF_TRACE_URL = 'https://cloudflare.com/cdn-cgi/trace';
 const WATCHER_CF_V4_URL = 'https://ipv4.icanhazip.com';
 const WATCHER_FALLBACK_URLS = [
+  'https://ipv4.lafibre.info/ip.php',
   'https://v4.ident.me',
-  'https://ipv4.seeip.org'
+  'https://ipv4.geojs.io/v1/ip',
+  'https://stat.ripe.net/data/whats-my-ip/data.json'
 ];
 
 function parseWatcherTrace(text) {
@@ -2236,7 +2316,10 @@ function parseWatcherTrace(text) {
   if (!isValidIPv4(ip) && !isValidIPv6(ip)) {
     try {
       const parsed = JSON.parse(text);
-      if (parsed && typeof parsed.ip === 'string') ip = parsed.ip.trim();
+      const topIp = typeof parsed?.ip === 'string' ? parsed.ip.trim() : '';
+      const nestedIp = typeof parsed?.data?.ip === 'string' ? parsed.data.ip.trim() : '';
+      const candidate = topIp || nestedIp;
+      if (candidate) ip = candidate;
     } catch (e) {}
   }
   if (!isValidIPv4(ip) && !isValidIPv6(ip)) return null;
@@ -2287,7 +2370,7 @@ async function runWatcherTick() {
   const candidates = [];
   for (const url of orderedUrls) {
     const origin = new URL(url).origin;
-    if (!isOriginCoolingDown(origin)) candidates.push({ url, origin });
+    if (!isOriginCoolingDown(origin)) candidates.push({ url, origin, timeoutMs: url === primaryUrl ? 2000 : FALLBACK_FETCH_TIMEOUT_MS });
   }
   if (!candidates.length) return;
 
@@ -2297,7 +2380,7 @@ async function runWatcherTick() {
 
   for (const item of candidates) {
     try {
-      const res = await fetchWithTimeout(item.url, {}, 2000);
+      const res = await fetchWithTimeout(item.url, {}, item.timeoutMs);
       if (cGen !== clearGeneration) return;
       if (res?.ok) {
         const parsed = parseWatcherTrace(await res.text());

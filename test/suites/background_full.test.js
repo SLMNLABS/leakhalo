@@ -1217,17 +1217,23 @@ test('Russian and blocked-region multi-cloud failover, hedged geo, and sticky wa
       if (url.includes('api.ipify.org') || url.includes('api6.ipify.org')) {
         throw new Error('Blocked by RKN / DPI');
       }
+      if (url.startsWith('https://ipv4.lafibre.info/ip.php')) {
+        return body('198.51.100.99\n');
+      }
       if (url.startsWith('https://v4.ident.me')) {
         return body('198.51.100.99\n');
       }
       if (url.startsWith('https://v6.ident.me')) {
         return body('2001:db8::99\n');
       }
-      if (url.startsWith('https://ipv4.seeip.org')) {
+      if (url.startsWith('https://ipv4.geojs.io/v1/ip')) {
         return body('198.51.100.99\n');
       }
-      if (url.startsWith('https://ipv6.seeip.org')) {
+      if (url.startsWith('https://ipv6.geojs.io/v1/ip')) {
         return body('2001:db8::99\n');
+      }
+      if (url.startsWith('https://stat.ripe.net/data/whats-my-ip/data.json')) {
+        return body({ data: { ip: '198.51.100.99' } });
       }
       if (url.includes('ipwho.is') || url.includes('geojs.io')) {
         throw new Error('Service down or blocked');
@@ -1262,12 +1268,12 @@ test('Russian and blocked-region multi-cloud failover, hedged geo, and sticky wa
   assert.equal(vm.runInContext('isOriginCoolingDown("https://cloudflare.com")', c), true, 'Cloudflare origin is placed in cooldown');
   assert.equal(h.sessionData.networkCooldowns['https://cloudflare.com']?.strikes, 1, 'First failure records strike 1 in storage.session');
 
-  // Subsequent tick: while Cloudflare is cooling down, v4.ident.me is queried directly
+  // Subsequent tick: while Cloudflare is cooling down, ipv4.lafibre.info is queried directly first
   const reqLenBefore = requests.length;
   await vm.runInContext('runWatcherTick()', c);
   const newRequests = requests.slice(reqLenBefore);
   assert.ok(!newRequests.some(u => u.includes('cloudflare.com')), 'No Cloudflare probe while cooling down');
-  assert.ok(newRequests.some(u => u.includes('v4.ident.me')), 'v4.ident.me is queried directly');
+  assert.ok(newRequests.some(u => u.includes('ipv4.lafibre.info')), 'ipv4.lafibre.info is queried directly first');
 
   // Once cooldown expires, Cloudflare is retried first; a repeated failure escalates to strike 2 (long cooldown)
   vm.runInContext('networkCooldowns["https://cloudflare.com"].until = Date.now() - 1', c);
@@ -1708,7 +1714,7 @@ test('v1.3.3 Hedged IPv4 + Amazon fallback, 429 cooldown clear on v4Changed, ses
     fetch: async (url, opts) => {
       if (url.startsWith('https://cloudflare.com/')) return body('ip=198.51.100.70\nloc=US\n');
       if (url.startsWith('https://api.ipify.org')) return new Promise((_, rej) => opts?.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
-      if (url.startsWith('https://v4.ident.me') || url.startsWith('https://ipv4.seeip.org')) return body('', false, 500);
+      if (url.startsWith('https://ipv4.lafibre.info') || url.startsWith('https://stat.ripe.net') || url.startsWith('https://v4.ident.me') || url.startsWith('https://ipv4.geojs.io')) return body('', false, 500);
       if (url.startsWith('https://checkip.amazonaws.com')) return body('198.51.100.70\n');
       if (url.startsWith('https://ipwho.is/')) return body({ success: true, country_code: 'US', country: 'United States', city: 'LA', connection: { isp: 'TestISP', asn: 64500 } });
       return body('', false, 500);
@@ -2395,6 +2401,289 @@ test('v1.4.0 QA regression: mid-probe enableSessionHistory disable / Country Rul
   assert.equal(hPriv.localData.webRtcPolicyState?.levelOfControl, 'controlled_by_other_extensions', 'webRtcPolicyState.levelOfControl persisted even when .clear() rejected');
 
   hPriv.teardown();
+});
+
+test('v1.4.1 multi-backbone Russia resilience: RIPEstat parseWatcherTrace, RIPE_V6_ONLY, FALLBACK_FETCH_TIMEOUT_MS=3000, LaFibre, GeoJS, IPQuery & watcher failover', async () => {
+  const body = (obj, ok = true, status = 200) => ({
+    ok, status, headers: { get: () => null },
+    text: async () => typeof obj === 'string' ? obj : JSON.stringify(obj),
+    json: async () => obj
+  });
+
+  // 1. parseWatcherTrace handles RIPEstat JSON (IPv4 & IPv6), top-level JSON, and rejects invalid/private/HTML
+  const hParse = createBackgroundHarness();
+  const parse = (input) => vm.runInContext(`parseWatcherTrace(${JSON.stringify(input)})`, hParse.context);
+  assert.equal(vm.runInContext('FALLBACK_FETCH_TIMEOUT_MS', hParse.context), 3000);
+  assert.deepEqual(
+    Array.from(vm.runInContext('WATCHER_FALLBACK_URLS', hParse.context)),
+    [
+      'https://ipv4.lafibre.info/ip.php',
+      'https://v4.ident.me',
+      'https://ipv4.geojs.io/v1/ip',
+      'https://stat.ripe.net/data/whats-my-ip/data.json'
+    ]
+  );
+  assert.deepEqual({ ...parse('{"status":"ok","data":{"ip":"198.51.100.42"}}') }, { ip: '198.51.100.42', loc: '' });
+  assert.deepEqual({ ...parse('{"status":"ok","data":{"ip":" 2001:db8::42 "}}') }, { ip: '2001:db8::42', loc: '' });
+  assert.deepEqual({ ...parse('{"ip":"203.0.113.5"}') }, { ip: '203.0.113.5', loc: '' });
+  assert.deepEqual({ ...parse('{"ip":"   ","data":{"ip":"203.0.113.6"}}') }, { ip: '203.0.113.6', loc: '' });
+  assert.equal(parse('{"data":{"ip":"not-an-ip"}}'), null);
+  assert.equal(parse('{"data":{"ip":"192.168.1.1"}}'), null);
+  assert.equal(parse('<html><body>Captive Portal</body></html>'), null);
+  assert.equal(parse(''), null);
+  hParse.teardown();
+
+  // 2. probePublicIPv4 uses 2000ms for primary (cloudflare/icanhazip/ipify) and 3000ms for reserves,
+  //    and fails over through Scaleway (lafibre.info), RIPE NCC (stat.ripe.net), Hetzner (ident.me/GeoJS), and AWS (Amazon)
+  const probeTimeouts = {};
+  let mode = 'lafibre';
+  const hV4 = createBackgroundHarness({
+    initialLocal: { appSettings: { enableFastDetection: false } },
+    fetch: async (url) => {
+      if (url.includes('cloudflare.com') || url.includes('icanhazip.com') || url.includes('api.ipify.org')) {
+        return body('', false, 503);
+      }
+      if (url.startsWith('https://ipv4.lafibre.info/ip.php')) {
+        return mode === 'lafibre' ? body('198.51.100.85\n') : body('', false, 503);
+      }
+      if (url.startsWith('https://stat.ripe.net/data/whats-my-ip/data.json')) {
+        if (mode === 'ripe') return body({ status: 'ok', data: { ip: '198.51.100.86' } });
+        if (mode === 'ripe_v6') return body({ status: 'ok', data: { ip: '2a01:f900:12:17f::1' } });
+        if (mode === 'ripe_bad') return body({ status: 'ok', data: { ip: 'not-an-ip' } });
+        return body('', false, 503);
+      }
+      if (url.startsWith('https://v4.ident.me')) return body('', false, 503);
+      if (url.startsWith('https://ipv4.geojs.io/v1/ip')) {
+        return mode === 'geojs' ? body('198.51.100.88\n') : body('', false, 503);
+      }
+      if (url.startsWith('https://checkip.amazonaws.com')) return body('198.51.100.89\n');
+      return body('', false, 500);
+    }
+  });
+  hV4.context.__recordedTimeouts = probeTimeouts;
+  vm.runInContext(`
+    IPV4_HEDGE_MS = 10;
+    const __origFetchWithTimeout = fetchWithTimeout;
+    fetchWithTimeout = function(url, options, timeoutMs) {
+      __recordedTimeouts[new URL(url).origin] = timeoutMs;
+      return __origFetchWithTimeout(url, options, timeoutMs);
+    };
+  `, hV4.context);
+  const obsLafibre = await vm.runInContext('probePublicIPv4(false)', hV4.context);
+  assert.equal(obsLafibre.edge, null);
+  assert.equal(obsLafibre.independent?.source, 'lafibre');
+  assert.equal(obsLafibre.independent?.ip, '198.51.100.85');
+  assert.equal(probeTimeouts['https://cloudflare.com'], 2000);
+  assert.equal(probeTimeouts['https://ipv4.icanhazip.com'], 2000);
+  assert.equal(probeTimeouts['https://api.ipify.org'], 2000);
+  assert.equal(probeTimeouts['https://ipv4.lafibre.info'], 3000);
+
+  mode = 'ripe';
+  const obsRipe = await vm.runInContext('probePublicIPv4(true)', hV4.context);
+  assert.equal(obsRipe.independent?.source, 'RIPEstat');
+  assert.equal(obsRipe.independent?.ip, '198.51.100.86');
+  assert.equal(probeTimeouts['https://stat.ripe.net'], 3000);
+
+  mode = 'geojs';
+  const obsGeoJs = await vm.runInContext('probePublicIPv4(true)', hV4.context);
+  assert.equal(obsGeoJs.independent?.source, 'GeoJS');
+  assert.equal(obsGeoJs.independent?.ip, '198.51.100.88');
+  assert.equal(probeTimeouts['https://v4.ident.me'], 3000);
+  assert.equal(probeTimeouts['https://ipv4.geojs.io'], 3000);
+
+  mode = 'ripe_v6';
+  const obsRipeV6 = await vm.runInContext('probePublicIPv4(true)', hV4.context);
+  assert.equal(obsRipeV6.independent?.source, 'Amazon');
+  assert.equal(vm.runInContext('isOriginCoolingDown("https://stat.ripe.net")', hV4.context), false, 'RIPEstat IPv6 response must not trigger cooldown');
+
+  mode = 'ripe_bad';
+  const obsAmazon = await vm.runInContext('probePublicIPv4(true)', hV4.context);
+  assert.equal(obsAmazon.independent?.source, 'Amazon');
+  assert.equal(obsAmazon.independent?.ip, '198.51.100.89');
+  assert.equal(probeTimeouts['https://checkip.amazonaws.com'], 3000);
+  hV4.teardown();
+
+  // 3. getFastPublicIPv6 fails over to ipv6.lafibre.info/ip.php and ipv6.geojs.io/v1/ip, handling invalid/non-ok responses cleanly
+  let v6Mode = 'lafibre_ok';
+  const hV6 = createBackgroundHarness({
+    fetch: async (url) => {
+      if (url.startsWith('https://ipv6.icanhazip.com') || url.startsWith('https://api6.ipify.org') || url.startsWith('https://v6.ident.me')) {
+        return body('', false, 503);
+      }
+      if (url.startsWith('https://ipv6.lafibre.info/ip.php')) {
+        if (v6Mode === 'lafibre_ok') return body('2001:DB8::66\n');
+        if (v6Mode === 'bad') return body('not-ipv6\n');
+        return body('', false, 503);
+      }
+      if (url.startsWith('https://ipv6.geojs.io/v1/ip')) {
+        if (v6Mode === 'ok') return body('2001:DB8::77\n');
+        if (v6Mode === 'bad') return body('not-ipv6\n');
+        return body('', false, 500);
+      }
+      return body('', false, 500);
+    }
+  });
+  assert.equal(await vm.runInContext('getFastPublicIPv6()', hV6.context), '2001:db8::66');
+  v6Mode = 'ok';
+  const gotV6 = await vm.runInContext('getFastPublicIPv6()', hV6.context);
+  assert.equal(gotV6, '2001:db8::77');
+  assert.ok(vm.runInContext('lastMeasuredV6LatencyMs', hV6.context) >= 1);
+  v6Mode = 'bad';
+  assert.equal(await vm.runInContext('getFastPublicIPv6()', hV6.context), null);
+  v6Mode = 'err';
+  assert.equal(await vm.runInContext('getFastPublicIPv6()', hV6.context), null);
+  hV6.teardown();
+
+  // 4. Watcher failover when Cloudflare is down -> ipv4.lafibre.info -> v4.ident.me -> ipv4.geojs.io/v1/ip -> stat.ripe.net
+  //    with 2000ms primary timeout and 3000ms fallback timeout
+  const watcherTimeouts = {};
+  const watcherHits = [];
+  let watcherStage = 'lafibre';
+  const hW = createBackgroundHarness({
+    initialLocal: {
+      appSettings: { enableFastDetection: false },
+      latestV4Info: { ip: '198.51.100.1', countryCode: 'US', vantage: 'edge' }
+    },
+    fetch: async (url) => {
+      watcherHits.push(url);
+      if (url.includes('cloudflare.com') || url.includes('icanhazip.com')) return body('', false, 503);
+      if (url.startsWith('https://ipv4.lafibre.info/ip.php')) {
+        return watcherStage === 'lafibre' ? body('198.51.100.1\n') : body('', false, 503);
+      }
+      if (url.startsWith('https://v4.ident.me')) {
+        return watcherStage === 'ident' ? body('198.51.100.1\n') : body('', false, 503);
+      }
+      if (url.startsWith('https://ipv4.geojs.io/v1/ip')) {
+        return watcherStage === 'geojs' ? body('198.51.100.1\n') : body('', false, 503);
+      }
+      if (url.startsWith('https://stat.ripe.net/data/whats-my-ip/data.json')) {
+        return watcherStage === 'ripe' ? body({ status: 'ok', data: { ip: '203.0.113.88' } }) : body('', false, 503);
+      }
+      return body('', false, 500);
+    }
+  });
+  hW.context.__watcherTimeouts = watcherTimeouts;
+  vm.runInContext(`
+    const __origWFetch = fetchWithTimeout;
+    fetchWithTimeout = function(url, options, timeoutMs) {
+      __watcherTimeouts[new URL(url).origin] = timeoutMs;
+      return __origWFetch(url, options, timeoutMs);
+    };
+  `, hW.context);
+
+  await new Promise(r => setTimeout(r, 20));
+  await vm.runInContext('(async () => { watcherRunning = true; traceSucceededOnce = true; await runWatcherTick(); })()', hW.context);
+  assert.equal(watcherTimeouts['https://cloudflare.com'], 2000);
+  assert.equal(watcherTimeouts['https://ipv4.lafibre.info'], 3000);
+  assert.ok(watcherHits.some(u => u.startsWith('https://ipv4.lafibre.info/ip.php')));
+  const activeL = vm.runInContext('activeProbePromise', hW.context);
+  if (activeL) await activeL;
+
+  watcherStage = 'ident';
+  await vm.runInContext('clearNetworkCooldowns(); runWatcherTick()', hW.context);
+  assert.equal(watcherTimeouts['https://v4.ident.me'], 3000);
+  assert.ok(watcherHits.some(u => u.startsWith('https://v4.ident.me')));
+  const activeI = vm.runInContext('activeProbePromise', hW.context);
+  if (activeI) await activeI;
+
+  watcherStage = 'geojs';
+  await vm.runInContext('clearNetworkCooldowns(); runWatcherTick()', hW.context);
+  assert.equal(watcherTimeouts['https://ipv4.geojs.io'], 3000);
+  assert.ok(watcherHits.some(u => u.startsWith('https://ipv4.geojs.io/v1/ip')));
+  const activeG = vm.runInContext('activeProbePromise', hW.context);
+  if (activeG) await activeG;
+
+  watcherStage = 'ripe';
+  await vm.runInContext('clearNetworkCooldowns(); runWatcherTick()', hW.context);
+  assert.equal(watcherTimeouts['https://stat.ripe.net'], 3000);
+  assert.ok(watcherHits.some(u => u.startsWith('https://stat.ripe.net/data/whats-my-ip/data.json')));
+  assert.equal(vm.runInContext('lastTraceKey', hW.context), '203.0.113.88|', 'RIPEstat IP change updates lastTraceKey');
+  const activeW = vm.runInContext('activeProbePromise', hW.context);
+  if (activeW) await activeW;
+  hW.teardown();
+
+  // 5. Phase 2: fetchGeoLocation P4 failover to api.ipquery.io (OVH AS16276) + invalid/429 handling
+  let iqMode = 'mobile';
+  const hIq = createBackgroundHarness({
+    fetch: async (url) => {
+      if (url.includes('ipwho.is') || url.includes('get.geojs.io') || url.includes('ipinfo.io')) {
+        return body('', false, 503);
+      }
+      if (url.startsWith('https://api.ipquery.io/')) {
+        if (iqMode === 'mobile') {
+          return body({
+            ip: '213.87.129.1',
+            location: { country: 'Russia', country_code: 'RU', city: 'Moscow', state: 'Moscow', timezone: 'Europe/Moscow', latitude: 55.75, longitude: 37.61 },
+            isp: { isp: 'MTS PJSC', org: 'Mobile TeleSystems', asn: 'AS8359' },
+            risk: { is_mobile: true, is_vpn: false, is_proxy: false, is_datacenter: false }
+          });
+        }
+        if (iqMode === 'vpn') {
+          return body({
+            ip: '198.51.100.7',
+            location: { country: 'Germany', country_code: 'DE', city: 'Frankfurt', state: 'Hesse', timezone: 'Europe/Berlin', latitude: 50.11, longitude: 8.68 },
+            isp: { isp: 'Example Relay', org: 'Example Relay', asn: 'AS64500' },
+            risk: { is_mobile: false, is_vpn: true, is_proxy: false, is_datacenter: true }
+          });
+        }
+        if (iqMode === 'tor') {
+          return body({
+            ip: '198.51.100.11',
+            location: { country: 'Netherlands', country_code: 'NL', city: 'Amsterdam', state: 'North Holland', timezone: 'Europe/Amsterdam', latitude: 52.37, longitude: 4.89 },
+            isp: { isp: 'Example Exit', org: 'Example Exit', asn: 'AS64501' },
+            risk: { is_mobile: false, is_vpn: false, is_proxy: false, is_tor: true, is_datacenter: false }
+          });
+        }
+        if (iqMode === 'invalid') return body({ ip: '198.51.100.7' });
+        if (iqMode === '429') return body('', false, 429);
+      }
+      return body('', false, 500);
+    }
+  });
+  vm.runInContext('GEO_HEDGE_MS = 10', hIq.context);
+  const iqMobile = await vm.runInContext('fetchGeoLocation("213.87.129.1", "", Date.now() + 5000)', hIq.context);
+  assert.equal(iqMobile.countryCode, 'RU');
+  assert.equal(iqMobile.city, 'Moscow');
+  assert.equal(iqMobile.isp, 'MTS PJSC');
+  assert.equal(iqMobile.asn, 'AS8359');
+  assert.equal(iqMobile.connectionType, 'Mobile');
+  assert.equal(iqMobile.timezone, 'Europe/Moscow');
+
+  iqMode = 'vpn';
+  const iqVpn = await vm.runInContext('fetchGeoLocation("198.51.100.7", "", Date.now() + 5000)', hIq.context);
+  assert.equal(iqVpn.countryCode, 'DE');
+  assert.equal(iqVpn.connectionType, 'VPN / Relay');
+
+  iqMode = 'tor';
+  const iqTor = await vm.runInContext('fetchGeoLocation("198.51.100.11", "", Date.now() + 5000)', hIq.context);
+  assert.equal(iqTor.countryCode, 'NL');
+  assert.equal(iqTor.connectionType, 'VPN / Relay');
+
+  iqMode = 'invalid';
+  const iqInvalid = await vm.runInContext('fetchGeoLocation("198.51.100.8", "TR", Date.now() + 5000)', hIq.context);
+  assert.equal(iqInvalid.countryCode, 'TR');
+  assert.equal(iqInvalid.isp, 'N/A');
+
+  iqMode = '429';
+  await vm.runInContext('fetchGeoLocation("198.51.100.9", "", Date.now() + 5000)', hIq.context);
+  assert.ok(hIq.localData.providerCooldowns['https://api.ipquery.io'] > Date.now(), '429 from ipquery.io triggers cooldown');
+  hIq.teardown();
+
+  // 6. Phase 2: internetReachable stays true when Cloudflare + ipify + AWS fail but RIPEstat / LaFibre respond
+  let reachMode = 'ripe';
+  const hReach = createBackgroundHarness({
+    fetch: async (url) => {
+      if (reachMode === 'ripe' && url.startsWith('https://stat.ripe.net/')) return body({ status: 'ok' });
+      if (reachMode === 'lafibre' && url.startsWith('https://ipv4.lafibre.info/')) return body('198.51.100.1\n');
+      throw new Error('blocked');
+    }
+  });
+  assert.equal(await vm.runInContext('internetReachable()', hReach.context), true);
+  reachMode = 'lafibre';
+  assert.equal(await vm.runInContext('internetReachable()', hReach.context), true);
+  reachMode = 'none';
+  assert.equal(await vm.runInContext('internetReachable()', hReach.context), false);
+  hReach.teardown();
 });
 
 if (require.main === module) {

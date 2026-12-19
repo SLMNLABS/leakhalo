@@ -126,8 +126,20 @@ const context = vm.createContext({
     if (url.startsWith('https://ipv6.icanhazip.com')) return currentV6 ? result(`${currentV6}\n`) : result('invalid');
     if (url.startsWith('https://v4.ident.me')) return watcherDown ? result('', false) : result(`${currentV4}\n`);
     if (url.startsWith('https://v6.ident.me')) return currentV6 ? result(`${currentV6}\n`) : result('invalid');
-    if (url.startsWith('https://ipv4.seeip.org')) return watcherDown ? result('', false) : result(`${currentV4}\n`);
-    if (url.startsWith('https://ipv6.seeip.org')) return currentV6 ? result(`${currentV6}\n`) : result('invalid');
+    if (url.startsWith('https://ipv4.lafibre.info/ip.php')) return watcherDown ? result('', false) : result(`${currentV4}\n`);
+    if (url.startsWith('https://ipv6.lafibre.info/ip.php')) return currentV6 ? result(`${currentV6}\n`) : result('invalid');
+    if (url.startsWith('https://ipv4.geojs.io/v1/ip')) return watcherDown ? result('', false) : result(`${currentV4}\n`);
+    if (url.startsWith('https://ipv6.geojs.io/v1/ip')) return currentV6 ? result(`${currentV6}\n`) : result('invalid');
+    if (url.startsWith('https://stat.ripe.net/data/whats-my-ip/data.json')) return watcherDown ? result('', false) : result({ status: 'ok', data: { ip: currentV4 } });
+    if (url.startsWith('https://api.ipquery.io/')) {
+      if (geoDown) return result('', false, 503);
+      return result({
+        ip: currentV4,
+        location: { country_code: 'US', country: 'United States', city: 'New York', state: 'New York', timezone: 'America/New_York', latitude: 40.71, longitude: -74.0 },
+        isp: { isp: 'Example ISP', org: 'Example ISP', asn: 'AS64500' },
+        risk: { is_mobile: false, is_vpn: false, is_proxy: false, is_datacenter: false }
+      });
+    }
     if (url.startsWith('https://ipinfo.io/')) {
       if (geoDown) return result('', false, 503);
       return result({
@@ -137,7 +149,7 @@ const context = vm.createContext({
         org: 'AS64500 Example ISP'
       });
     }
-    if (geoDown && /ipwho\.is|geojs\.io|ipinfo\.io/.test(url)) return result('', false, 503);
+    if (geoDown && /ipwho\.is|geojs\.io|ipinfo\.io|ipquery\.io/.test(url)) return result('', false, 503);
     if (url.startsWith('https://ipwho.is/')) {
       if (geoGate) { notifyGeoStarted(); await geoGate; }
       return result({
